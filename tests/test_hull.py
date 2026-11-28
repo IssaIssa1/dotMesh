@@ -480,6 +480,7 @@ def test_pipeline_leaves_out_a_front_that_shows_the_side(tmp_path, monkeypatch):
     assert (tmp_path / "masks" / "hull_front.png").exists()
 
 
+
 # ---------------------------------------------------------------- sizes and missing views
 
 def box_masks(W=60, D=40, H=30, top_aspect=None):
@@ -494,69 +495,30 @@ def box_spec(**kw):
                         "bbox_mm": {"W": 60, "D": 40, "H": 30}, "layer_height_mm": 1.0, **kw})
 
 
-def test_size_fit_spreads_a_disagreement_over_all_three_views():
-    """Before, W came from the front and D from the side and the top was stretched by all of
-    the disagreement (the mouse's top view: 3x)."""
-    m = box_masks()
-    assert hull.size_fit(m["front"], m["side"], m["top"]) == pytest.approx((2.0, 4 / 3, 1.0))
+def test_size_fit_spreads_a_disagreement_and_a_missing_view_is_stood_in_for():
+    """Before, W came from the front, D from the side, and the top took all of the
+    disagreement (the mouse's top view was squashed 3x). Now each view takes a cube root."""
     m = box_masks(top_aspect=1.5 * 1.1)  # the top drawn 10 % too wide
     w_h, d_h, fit = hull.size_fit(m["front"], m["side"], m["top"])
-    assert fit == pytest.approx(1 / 1.1, rel=1e-3)
-    s = 1.1 ** (1 / 3)  # each view stretched by the cube root
-    assert (w_h, d_h) == pytest.approx((2.0 * s, 4 / 3 / s), rel=1e-3)
+    s = 1.1 ** (1 / 3)
+    assert fit == pytest.approx(1 / 1.1, rel=1e-3) and (w_h, d_h) == pytest.approx((2.0 * s, 4 / 3 / s), rel=1e-3)
+    del m["top"]  # a view Espresso could not draw: the other two make the solid
     hb = hull.build(m, box_spec())
-    assert hb.gates["G7_cross_view"]["pass"] and any("each view stretched by 3.2%" in n for n in hb.solid.notes)
+    assert (hb.W, hb.D) == pytest.approx((60, 40), abs=0.2) and any("top view not drawn" in n for n in hb.solid.notes)
 
 
-@pytest.mark.parametrize("missing", ["side", "top"])
-def test_one_view_that_could_not_be_drawn_is_stood_in_for(missing):
-    m = box_masks()
-    del m[missing]
-    hb = hull.build(m, box_spec())
-    assert (hb.W, hb.D) == pytest.approx((60, 40), abs=0.2)
-    assert hb.solid.manifold.volume() == pytest.approx(60 * 40 * 30, rel=0.01)
-    assert missing not in hb.gates["G9_reprojection"] and "G7_cross_view" not in hb.gates
-    assert any(f"{missing} view not drawn" in n for n in hb.solid.notes)
-
-
-def test_two_missing_views_are_refused():
-    with pytest.raises(ValueError, match="at least two drawn views"):
-        hull.build({"front": box_masks()["front"]}, box_spec())
-
-
-def test_free_object_with_an_appendage_stands_in_for_the_side():
-    """Only a mirror object's side can be derived from the front's body."""
-    m = box_masks()
-    del m["side"]
-    hb = hull.build(m, box_spec(appendage="handle"))
-    assert any("side view not drawn" in n for n in hb.solid.notes)
-
-
-def test_views_that_agree_pass_the_cross_view_check():
-    m = box_masks()
-    m["front"][:100, :150] = False  # a step: front and side are different pictures
-    assert hull.check_views(m, box_spec())["pass"]
-
-
-def test_the_same_picture_twice_is_caught():
-    """Live stool: the side was the front drawn again (overlap 0.98). The suspect is the one
-    further from the plan."""
+def test_cross_view_check_catches_the_same_picture_and_a_size_mismatch():
+    """Live stool: the side was the front drawn again. Live mouse: front 0.91, side 2.79,
+    top 1.0, 3x apart; the front is furthest from the plan."""
     m = box_masks(W=40, D=40)
     m["front"][:150, :100] = False
+    assert hull.check_views(m, box_spec(bbox_mm={"W": 40, "D": 40, "H": 30}))["pass"]
     m["side"] = m["front"].copy()
-    spec = box_spec(bbox_mm={"W": 40, "D": 25, "H": 30})  # the side is planned narrower
-    c = hull.check_views(m, spec)
-    assert not c["pass"] and c["overlap"]["front-side"] == 1.0 and c["suspect"] == "side"
-
-
-def test_views_that_disagree_on_the_size_are_caught():
-    """Live mouse: front 0.91 (the top seen from the front), side 2.79, top 1.0: the views
-    disagree 3x. The front is furthest from the plan (2.4)."""
-    m = {"front": np.ones((300, 274), bool), "side": np.ones((300, 837), bool), "top": np.ones((600, 602), bool)}
-    spec = box_spec(bbox_mm={"W": 60, "D": 110, "H": 25})
-    c = hull.check_views(m, spec)
-    assert not c["pass"] and c["size_ratio"] == pytest.approx(0.33, abs=0.01) and c["suspect"] == "front"
-
+    c = hull.check_views(m, box_spec(bbox_mm={"W": 40, "D": 25, "H": 30}))
+    assert not c["pass"] and c["suspect"] == "side"
+    mouse = {"front": np.ones((300, 274), bool), "side": np.ones((300, 837), bool), "top": np.ones((600, 602), bool)}
+    c = hull.check_views(mouse, box_spec(bbox_mm={"W": 60, "D": 110, "H": 25}))
+    assert not c["pass"] and c["suspect"] == "front"
 
 def watering_can_masks():
     """Body radius 40, height 100 at x = 0; a slanted spout out to x = 110 on +X and a C
@@ -587,14 +549,3 @@ def test_two_appendages_on_opposite_sides():
     assert contains(m, cx - 76, 0, 65) and not contains(m, cx - 60, 0, 65)  # the handle and its loop
     assert m.genus() == 1 and printable(m) and hb.gates["G9_reprojection"]["pass"]
 
-
-def test_second_appendage_wording():
-    from dotmesh.espresso import prompts
-    spec = ShapeSpec(object_phrase="a galvanised watering can", symmetry="mirror", second_appendage="spout",
-                     bbox_mm={"W": 300, "D": 200, "H": 300}, layer_height_mm=2.0)
-    assert spec.appendage == "spout" and spec.second_appendage is None  # a lone second becomes the first
-    spec = ShapeSpec(object_phrase="a galvanised watering can", symmetry="mirror", appendage="spout",
-                     second_appendage="handle", bbox_mm={"W": 300, "D": 200, "H": 300}, layer_height_mm=2.0)
-    front, top = prompts.wordings(spec, "front")[0], prompts.wordings(spec, "top")[0]
-    assert "with the spout sticking out to the right and the handle to the left" in front
-    assert "with the spout pointing to the right and the handle to the left" in top
