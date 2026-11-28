@@ -73,7 +73,12 @@ Tests: `.venv/bin/python -m pytest -q tests`
    free object. Espresso cannot draw an appendage end-on, so for
    an object with one (a mug's handle) the side view is not drawn: it is the front view's
    body (the front intersected with its own reflection), and the top view is placed on the
-   front by the body. Hollow objects get an inward offset with open ends
+   front by the body. Nor can it draw a long object end-on: a mouse's or a car's front
+   comes back as its side profile or its top, which would make it as wide as it is long.
+   When no front drawing passes, the ones the visual check never saw are shown to it, and
+   if none shows the front, the front is left out: W comes from the top view's proportions,
+   and a mirror object is rounded across (a superellipse dome), since the side and top alone
+   leave square edges. Hollow objects get an inward offset with open ends
    as specified; for hull objects, cavity parts narrower than two walls are left solid, so a
    handle stays solid, and a cavity piece that would be sealed inside stays solid when the
    spec has an open end.

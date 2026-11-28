@@ -140,6 +140,50 @@ async def _try_view(run: Run, esp: EspressoClient, llm, spec: ShapeSpec, view: s
     return None, tried
 
 
+def _can_leave_out(spec: ShapeSpec, view: str) -> bool:
+    """The hull can stand in for the front view when the side and top are drawn. With an
+    appendage there is no side view and the front is the only view that shows it."""
+    return view == "front" and spec.symmetry in ("mirror", "free") and {"side", "top"} <= set(spec.views)
+
+
+async def _best_effort(run: Run, llm, spec: ShapeSpec, view: str, tried: list[Candidate]) -> Candidate | None:
+    """No candidate passed every gate: the one with most gates passed. For a front view the
+    hull can do without, only a drawing the visual check says shows the front: a long object
+    seen end-on (a mouse, a car) comes back as its side profile or its top, which would set
+    W to the length. Candidates that failed a cheap gate were never shown to the check, so
+    they are now. None means leave the view out."""
+    usable = sorted((c for c in tried if c.sil is not None and c.sil.mask.size > 4), key=lambda c: -c.score)
+    if not usable:
+        raise RuntimeError(f"no usable drawing for the {view} view")
+    if not _can_leave_out(spec, view):
+        return usable[0]
+
+    async def judge(c: Candidate) -> bool:
+        png = run.dir / c.png_file
+        if not png.exists():
+            return False
+        try:
+            v = await llm.judge(png.read_bytes(), spec, view, from_image=c.from_image)
+        except Exception as e:  # noqa: BLE001 - a failed check must not fail the run
+            run.status("judge", f"{view} view: could not check {c.label} ({type(e).__name__})")
+            return False
+        c.verdict = v.model_dump()
+        c.gates["G5_visual"] = {"pass": v.passed, "view_shown": v.view_shown, "reason": v.reason}
+        _record_evaluation(run, c)
+        return True
+
+    unseen = [c for c in usable if c.verdict is None]
+    if unseen:
+        run.status("judge", f"{view} view: no drawing passed; checking which ones show the {view}")
+    checked = await asyncio.gather(*(judge(c) for c in unseen))
+    for c in usable:
+        if (c.verdict or {}).get("view_shown") == view:
+            return c
+    if not all(checked):
+        return usable[0]  # the check itself failed: keep the drawing rather than guess
+    return None
+
+
 def _record(run: Run, rec: dict) -> None:
     """Dev-mode trace of what the pipeline did with each Espresso output, keyed by call id."""
     with open(run.dir / "candidates.jsonl", "a") as f:
@@ -151,13 +195,19 @@ async def _evaluate(run: Run, llm, spec: ShapeSpec, view: str, i: int, prompt: s
     label = label or f"wording {i + 1}"
     cand = await _evaluate_inner(run, llm, spec, view, i, prompt, svg, label, from_image)
     cand.call_id = call_id
-    _record(run, {"event": "evaluated", "call_id": call_id, "view": view, "wording": i + 1,
-                  "label": label, "from_image": from_image,
-                  "gates": cand.gates, "verdict": cand.verdict, "passed": cand.passed,
-                  "mask": f"masks/{view}_{i}.png" if (run.dir / "masks" / f"{view}_{i}.png").exists() else None,
-                  "render": cand.png_file, "parts": cand.sil.parts if cand.sil else [],
-                  "dropped": cand.sil.dropped if cand.sil else []})
+    _record_evaluation(run, cand)
     return cand
+
+
+def _record_evaluation(run: Run, c: Candidate) -> None:
+    """The candidate's gates as they stand; a later record for the same call replaces it."""
+    mask = f"masks/{c.view}_{c.index}.png"
+    _record(run, {"event": "evaluated", "call_id": c.call_id, "view": c.view, "wording": c.index + 1,
+                  "label": c.label, "from_image": c.from_image,
+                  "gates": c.gates, "verdict": c.verdict, "passed": c.passed,
+                  "mask": mask if (run.dir / mask).exists() else None,
+                  "render": c.png_file, "parts": c.sil.parts if c.sil else [],
+                  "dropped": c.sil.dropped if c.sil else []})
 
 
 async def _evaluate_inner(run: Run, llm, spec: ShapeSpec, view: str, i: int, prompt: str, svg: str,
@@ -275,18 +325,26 @@ async def run(description: str, *, spec: ShapeSpec | None = None, height_mm: flo
         accepted: dict[str, Candidate] = {}
         best_effort = []
         result["candidates"] = {}
+        failed = [(v, tried) for v, (cand, tried) in zip(spec.views, outcomes) if cand is None]
+        picks = dict(zip((v for v, _ in failed),
+                         await asyncio.gather(*(_best_effort(r, llm, spec, v, t) for v, t in failed))))
         for view, (cand, tried) in zip(spec.views, outcomes):
+            if cand is None:
+                cand = picks[view]
+                if cand is None:
+                    shown = sorted({(c.verdict or {}).get("view_shown") or "?" for c in tried})
+                    _record(r, {"event": "left_out", "view": view})
+                    r.status("draw", f"{view} view: no drawing shows it; the side and top views make the shape")
+                    best_effort.append(f"{view} view: no drawing shows it (the drawings show: {', '.join(shown)}); "
+                                       f"built from the side and top views")
+                else:
+                    _record(r, {"event": "accepted", "call_id": cand.call_id, "view": view, "best_effort": True})
+                    best_effort.append(f"{view} view: no candidate passed every gate; used {cand.label}")
             result["candidates"][view] = [
                 {"index": c.index, "label": c.label, "from_image": c.from_image, "prompt": c.prompt,
                  "svg": c.svg_file, "png": c.png_file, "gates": c.gates, "accepted": c is cand} for c in tried]
-            if cand is None:
-                usable = [c for c in tried if c.sil is not None and c.sil.mask.size > 4]
-                if not usable:
-                    raise RuntimeError(f"no usable drawing for the {view} view")
-                cand = max(usable, key=lambda c: c.score)
-                _record(r, {"event": "accepted", "call_id": cand.call_id, "view": view, "best_effort": True})
-                best_effort.append(f"{view} view: no candidate passed every gate; used {cand.label}")
-            accepted[view] = cand
+            if cand is not None:
+                accepted[view] = cand
 
         # 6. volume
         r.status("volume", "building the solid")
@@ -326,7 +384,8 @@ async def run(description: str, *, spec: ShapeSpec | None = None, height_mm: flo
                 best_effort.append(f"top view proportions ({g['G7_cross_view']['top_aspect']}) disagree with "
                                    f"front and side ({g['G7_cross_view']['front_side_aspect']}) by more than 15 %")
             if not g["G9_reprojection"]["pass"]:
-                worst = min(hull.VIEWS, key=lambda v: g["G9_reprojection"][v])
+                worst = min((v for v in hull.VIEWS if v in g["G9_reprojection"]),
+                            key=lambda v: g["G9_reprojection"][v])
                 best_effort.append(f"views disagree: only {g['G9_reprojection'][worst]:.0%} of the {worst} "
                                    f"view survives the other two")
             solid = hb.solid

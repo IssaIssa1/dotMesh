@@ -181,6 +181,21 @@ class Prepared:
     notes: list[str] = field(default_factory=list)
     mirror_iou: dict[str, float] = field(default_factory=dict)
     side_derived: bool = False
+    front_derived: bool = False
+
+
+def end_on_front(h: int, aspect: float, rounded: bool) -> np.ndarray:
+    """A stand-in front view, h px tall and aspect x h wide, for an object whose end-on view
+    could not be drawn. Rounded, it is a superellipse dome (|x|^3 + z^3 <= 1, full width at
+    the base): the shoulders a mirror object's cross-section has, where the side and top
+    alone would leave square edges. Not rounded (no mirror plane to justify a guess), it
+    carves nothing."""
+    w = max(1, int(round(h * aspect)))
+    if not rounded:
+        return np.ones((h, w), bool)
+    x = (np.arange(w) + 0.5) / w * 2 - 1
+    z = (h - np.arange(h) - 0.5) / h
+    return np.abs(x)[None, :] ** 3 + z[:, None] ** 3 <= 1
 
 
 def prepare(masks: dict[str, np.ndarray], spec: ShapeSpec, rim_views: set[str] = frozenset()) -> Prepared:
@@ -188,7 +203,11 @@ def prepare(masks: dict[str, np.ndarray], spec: ShapeSpec, rim_views: set[str] =
     derive W and D: the front view fixes W:H, the side view D:H at the same H.
 
     Without a side view (an appendage cannot be drawn end-on), the side is the front view's
-    body without the appendage, and D comes from the top view."""
+    body without the appendage, and D comes from the top view.
+
+    Without a front view (a long object such as a mouse or a car seen end-on comes back as
+    its side profile, which would set W to the length), D comes from the side view, W from
+    the top view's proportions, and the front is end_on_front."""
     axis = mirror_axis(spec)
     H = spec.bbox_mm.H
     out, notes, ious = {}, [], {}
@@ -216,6 +235,16 @@ def prepare(masks: dict[str, np.ndarray], spec: ShapeSpec, rim_views: set[str] =
                 notes.append("top view: opening filled; the cavity comes from the spec")
             m = filled
         out[v] = np.ascontiguousarray(m)
+    if "front" not in out:
+        if "side" not in out or "top" not in out:
+            raise ValueError("without a front view the hull needs a side and a top view")
+        D = H * out["side"].shape[1] / out["side"].shape[0]
+        W = D * out["top"].shape[1] / out["top"].shape[0]
+        out["front"] = end_on_front(out["side"].shape[0], W / H, rounded=axis == "x")
+        notes.append("front view not drawn (Espresso drew no end-on view): W from the top view's "
+                     "proportions" + (", rounded across like a mirror object's cross-section"
+                                      if axis == "x" else ", the front left uncarved"))
+        return Prepared(out, round(W, 2), round(D, 2), H, notes, ious, front_derived=True)
     W = H * out["front"].shape[1] / out["front"].shape[0]
     derived = "side" not in out
     if derived and axis is None:
@@ -446,8 +475,9 @@ def build(masks: dict[str, np.ndarray], spec: ShapeSpec, rim_views: set[str] = f
     prep = prepare(masks, spec, rim_views)
     W, D, H = prep.W, prep.D, prep.H
     notes = list(prep.notes)
-    notes.append(f"W {W} mm from the front view, D {D} mm from the "
+    notes.append(f"W {W} mm from the {'top' if prep.front_derived else 'front'} view, D {D} mm from the "
                  f"{'top' if prep.side_derived else 'side'} view, H {H} mm from the spec")
+    drawn = [v for v in VIEWS if not (v == "front" and prep.front_derived)]
 
     # Two views share each axis (front and side: Z; front and top: X; side and top: Y), and
     # where their outlines have vertices at exactly the same coordinate (identical drawings,
@@ -477,6 +507,8 @@ def build(masks: dict[str, np.ndarray], spec: ShapeSpec, rim_views: set[str] = f
     carved = carve(prep.masks, nudges[0])
     drawn_volume, flipped = carved[1].volume(), []
     for views in FLIP_OPTIONS[axis]:
+        if not set(views) <= set(drawn):
+            continue  # the stand-in front is symmetric
         alt = dict(prep.masks, **{v: prep.masks[v][:, ::-1] for v in views})
         alt_carved = carve(alt, nudges[0])
         if alt_carved[1].volume() > max(1.03 * drawn_volume, carved[1].volume()):
@@ -500,10 +532,10 @@ def build(masks: dict[str, np.ndarray], spec: ShapeSpec, rim_views: set[str] = f
 
     gates = {
         # G9: how much of each drawing survives the other two
-        "G9_reprojection": {"pass": min(ious.values()) >= 0.90,
-                            **{v: round(i, 3) for v, i in ious.items()}},
+        "G9_reprojection": {"pass": min(ious[v] for v in drawn) >= 0.90,
+                            **{v: round(ious[v], 3) for v in drawn}},
     }
-    if not prep.side_derived:
+    if not (prep.side_derived or prep.front_derived):
         # G7: the top view must agree with W and D found from the front and side
         top_aspect = prep.masks["top"].shape[1] / prep.masks["top"].shape[0]
         ratio = top_aspect / (W / D)

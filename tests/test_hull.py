@@ -408,3 +408,72 @@ def test_pipeline_builds_a_free_object_offline(tmp_path, monkeypatch):
     assert res["mesh"]["watertight"] and res["mesh"]["bodies"] == 1
     assert res["mesh"]["volume_mm3"] == pytest.approx(FREE_EXACT, rel=0.02)
     assert "no mirror plane" in (tmp_path / "report.md").read_text()
+
+
+def mouse_masks():
+    """A long low dome: side a half ellipse (D 100, H 30), top an ellipse (W 50, D 100)."""
+    Y, Z = grid(-50, 50, 0, 30)
+    X, Yt = grid(-25, 25, -50, 50)
+    return {"side": (Y / 50) ** 2 + (Z / 30) ** 2 <= 1, "top": (X / 25) ** 2 + (Yt / 50) ** 2 <= 1}
+
+
+@pytest.mark.parametrize("symmetry", ["mirror", "free"])
+def test_hull_without_a_front_view(symmetry):
+    """Live mouse (2026-11-28): every front Espresso drew was the side profile or the top,
+    and the side profile used as the front made the mouse as wide as it is long. Without a
+    front, W comes from the top view; a mirror object is rounded across, a free one is not
+    carved from the front at all."""
+    spec = ShapeSpec(object_phrase="a computer mouse", symmetry=symmetry, mirror_axis="x" if symmetry == "mirror" else None,
+                     bbox_mm={"W": 70, "D": 70, "H": 30}, layer_height_mm=1.0)
+    hb = hull.build(mouse_masks(), spec)
+    m = hb.solid.manifold
+    assert hb.W == pytest.approx(50, abs=0.3) and hb.D == pytest.approx(100, abs=0.3)
+    assert set(hb.gates) == {"G9_reprojection"} and hb.gates["G9_reprojection"]["pass"]
+    assert "front" not in hb.gates["G9_reprojection"]
+    assert any("front view not drawn" in n for n in hb.solid.notes)
+    assert len(m.decompose()) == 1 and printable(m)
+    assert contains(m, 0, 0, 29) and contains(m, 23, 0, 3)
+    assert contains(m, 23, 0, 25) == (symmetry == "free")  # the shoulder: rounded or square
+    if symmetry == "free":  # exactly the hull of the side and the top
+        X, Y, Z = np.meshgrid(*(np.linspace(a, b, n) for a, b, n in ((-25, 25, 201), (-50, 50, 401), (0, 30, 121))),
+                              indexing="ij")
+        inside = ((X / 25) ** 2 + (Y / 50) ** 2 <= 1) & ((Y / 50) ** 2 + (Z / 30) ** 2 <= 1)
+        assert m.volume() == pytest.approx(inside.mean() * 50 * 100 * 30, rel=0.02)
+
+
+def test_pipeline_leaves_out_a_front_that_shows_the_side(tmp_path, monkeypatch):
+    """Espresso draws the side profile for every front wording. Those fail the aspect gate,
+    so the visual check never saw them; it is asked now, says "side", and the front is
+    left out instead of setting W to the length."""
+    import asyncio
+
+    profile = espresso_svg(("body", "M262 500 A250 150 0 0 1 762 500 Z"))  # 500 x 150 px
+    pipeline = fake_services(monkeypatch, {
+        "front": profile, "side": profile,
+        "top": espresso_svg(("body", "M412 344 A100 200 0 1 1 612 344 A100 200 0 1 1 412 344 Z")),
+        "reference": profile,
+    })
+    from dotmesh.llm.gemini import Verdict
+
+    asked = []
+
+    class Judge:
+        async def judge(self, png, spec, view, **kw):
+            asked.append(view)
+            shown = "side" if view == "front" else view
+            return Verdict(passed=shown == view, view_shown=shown, reason="ok")
+
+    monkeypatch.setattr(pipeline, "get_llm", lambda s: Judge())
+    spec = ShapeSpec(object_phrase="a computer mouse", symmetry="mirror", mirror_axis="x",
+                     bbox_mm={"W": 50, "D": 100, "H": 30}, layer_height_mm=1.0)
+    res = asyncio.run(pipeline.run("a mouse", spec=spec, run_dir=tmp_path))
+
+    assert res["status"] == "best_effort"
+    assert set(res["views"]) == {"side", "top"}
+    assert asked.count("front") == 3  # each front wording checked once, after the fact
+    assert all(c["gates"]["G5_visual"]["view_shown"] == "side" for c in res["candidates"]["front"])
+    assert any(n.startswith("front view: no drawing shows it (the drawings show: side)") for n in res["best_effort"])
+    assert res["spec"]["bbox_mm"]["W"] == pytest.approx(50, abs=1)
+    assert res["spec"]["bbox_mm"]["D"] == pytest.approx(100, abs=1)
+    assert res["mesh"]["watertight"] and res["mesh"]["bodies"] == 1
+    assert (tmp_path / "masks" / "hull_front.png").exists()
