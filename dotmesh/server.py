@@ -9,6 +9,7 @@ import io
 import json
 import zipfile
 from pathlib import Path
+from typing import Annotated
 
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
@@ -212,7 +213,8 @@ async def run_drawings(run_id: str):
     rres = _result(_run_dir(root))
     items: list[dict] = []
 
-    def add(run: str, rel: str, view: str, label: str, drop: list[str] | None = None) -> str:
+    def add(run: str, rel: str, view: str, label: str, drop: list[str] | None = None,
+            colors: dict[str, str] | None = None) -> str:
         src = f"{run}/{rel}"
         if any(i["src"] == src for i in items):
             return src
@@ -221,7 +223,8 @@ async def run_drawings(run_id: str):
         except Exception:  # noqa: BLE001 - a drawing that does not parse is still listed
             parts = []
         items.append({"src": src, "url": f"/runs/{src}", "view": view, "label": label, "parts": parts,
-                      "drop": drop if drop is not None else [p["id"] for p in parts if p["dropped"]]})
+                      "drop": drop if drop is not None else [p["id"] for p in parts if p["dropped"]],
+                      "colors": colors or {}})
         return src
 
     for view, cands in (rres.get("candidates") or {}).items():
@@ -232,7 +235,8 @@ async def run_drawings(run_id: str):
     faces: dict[str, str] = {}
     if res.get("faces"):
         for face, info in res["faces"].items():
-            faces[face] = add(run_id, info["source_svg"], info["view"], f"your edit ({face} face)", info.get("drop"))
+            faces[face] = add(run_id, info["source_svg"], info["view"], f"your edit ({face} face)",
+                              info.get("drop"), info.get("colors"))
     else:
         for view, info in (res.get("views") or {}).items():
             faces[FACE_OF_VIEW[view]] = add(run_id, info["svg"], view, f"{view} · used")
@@ -304,6 +308,8 @@ class FaceIn(BaseModel):
     src: str | None = None             # a drawing of the run, as listed by /drawings
     svg: str | None = Field(default=None, max_length=4_000_000)  # or the SVG text, edited
     drop: list[str] = Field(default_factory=list, max_length=500)  # component ids to remove
+    # component id -> colour (#rrggbb): parts painted one colour are one object in every view
+    colors: dict[str, Annotated[str, Field(pattern=r"^#[0-9a-fA-F]{6}$")]] = Field(default_factory=dict)
 
 
 class RebuildRequest(BaseModel):
@@ -319,7 +325,8 @@ async def rebuild_run(run_id: str, req: RebuildRequest):
     for f in req.faces:
         if not f.svg and not f.src:
             raise HTTPException(400, f"the {f.face} face has no drawing")
-        faces.append(FaceEdit(f.face, f.svg or _svg_src(f.src), f.drop, f.src or "edited SVG"))
+        faces.append(FaceEdit(f.face, f.svg or _svg_src(f.src), f.drop, f.src or "edited SVG",
+                              {k: v.lower() for k, v in f.colors.items()}))
     spec = ShapeSpec(**json.loads((d / "spec.json").read_text()))
     try:
         faces_by_view(spec, faces)

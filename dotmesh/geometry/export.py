@@ -12,7 +12,17 @@ def to_trimesh(m: Manifold) -> trimesh.Trimesh:
     mesh = m.to_mesh()
     verts = np.asarray(mesh.vert_properties)[:, :3]
     faces = np.asarray(mesh.tri_verts)
-    return trimesh.Trimesh(vertices=verts, faces=faces, process=True)
+    tm = trimesh.Trimesh(vertices=verts, faces=faces, process=True)
+    # Booleans of solids that meet in coplanar faces can leave zero-volume slivers that only
+    # fall apart once vertices are merged by position, as a slicer merges them. They hold no
+    # material: drop them, so the mesh is the one body it is.
+    pieces = tm.split(only_watertight=False)
+    if len(pieces) > 1:
+        vols = [abs(float(p.volume)) for p in pieces]
+        keep = [p for p, v in zip(pieces, vols) if v > 1e-6 * sum(vols)]
+        if 0 < len(keep) < len(pieces):
+            tm = trimesh.util.concatenate(keep)
+    return tm
 
 
 def export(m: Manifold, out_dir: Path, color=(200, 90, 60, 255)) -> dict:

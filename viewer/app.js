@@ -479,7 +479,14 @@ $("ideas").querySelectorAll(".chip").forEach((c) => { c.onclick = () => { $("des
 const FACES = ["right", "left", "top", "bottom", "front", "back"];
 const FACE_VIEW = { front: "front", back: "front", right: "side", left: "side", top: "top", bottom: "top" };
 const OPP = { front: "back", back: "front", right: "left", left: "right", top: "bottom", bottom: "top" };
-const ed = { run: null, drawings: [], faces: {}, selFace: "front", sel: null, imgCache: new Map(), need: [] };
+const ed = { run: null, drawings: [], faces: {}, selFace: "front", sel: null, imgCache: new Map(), need: [], brush: null };
+// Paint colours: parts painted one colour are one object, in every drawing and every face.
+const PALETTE = ["#e6194b", "#3cb44b", "#ffe119", "#4363d8", "#f58231", "#911eb4", "#42d4f4", "#f032e6", "#bfef45", "#9a6324"];
+const SHAPES_SEL = "path, rect, circle, ellipse, polygon, polyline";
+function paint(root, colors) {
+  for (const [id, c] of colors) root.querySelector(`g[id="${CSS.escape(id)}"]`)?.querySelectorAll(SHAPES_SEL)
+    .forEach((el) => { el.setAttribute("fill", c); el.style.fill = c; });
+}
 
 const cubeCanvas = $("cube");
 const cubeRenderer = new THREE.WebGLRenderer({ canvas: cubeCanvas, antialias: true, alpha: true });
@@ -531,13 +538,14 @@ function partsOf(root) {
 function cleanedSvg(d) {
   const root = sanitize(d.text);
   for (const id of d.drop) root.querySelector(`g[id="${CSS.escape(id)}"]`)?.remove();
+  paint(root, d.colors);
   const vb = (root.getAttribute("viewBox") || "0 0 1024 1024").split(/[ ,]+/).map(Number);
   root.setAttribute("width", vb[2]); root.setAttribute("height", vb[3]);
   return new XMLSerializer().serializeToString(root);
 }
 
 function drawingImage(d) {
-  const key = d.src + "|" + d.rev + "|" + [...d.drop].sort().join(",");
+  const key = d.src + "|" + d.rev + "|" + [...d.drop].sort().join(",") + "|" + [...d.colors].sort().join(",");
   if (!ed.imgCache.has(key)) {
     ed.imgCache.set(key, new Promise((ok, bad) => {
       const img = new Image();
@@ -596,7 +604,8 @@ async function openEditor() {
   const data = await (await fetch(`/api/runs/${state.id}/drawings`)).json();
   const texts = await Promise.all(data.drawings.map((d) => fetch(d.url).then((r) => r.text())));
   ed.run = state.id;
-  ed.drawings = data.drawings.map((d, i) => ({ ...d, text: texts[i], original: texts[i], drop: new Set(d.drop), rev: 0, edited: false }));
+  ed.drawings = data.drawings.map((d, i) => ({ ...d, text: texts[i], original: texts[i], drop: new Set(d.drop),
+    colors: new Map(Object.entries(d.colors || {})), rev: 0, edited: false }));
   ed.faces = { ...data.faces };
   ed.need = requiredFaces(data.symmetry, data.appendage);
   ed.symmetry = data.symmetry;
@@ -643,20 +652,63 @@ function renderParts() {
   try { root = sanitize(d.text); } catch { $("partsvg").textContent = "This SVG does not parse."; return; }
   const parts = partsOf(root);
   for (const p of parts) root.querySelector(`g[id="${CSS.escape(p.id)}"]`).classList.toggle("off", d.drop.has(p.id));
+  paint(root, d.colors);
   root.removeAttribute("width"); root.removeAttribute("height");
   $("partsvg").replaceChildren(root);
   const byRule = new Set(d.parts.filter((p) => p.dropped).map((p) => p.id));
   $("partlist").innerHTML = parts.length ? parts.map((p) =>
     `<li data-id="${esc(p.id)}" class="${d.drop.has(p.id) ? "off" : ""}"><input type="checkbox"${d.drop.has(p.id) ? "" : " checked"}>` +
+    `${d.colors.has(p.id) ? `<i style="background:${d.colors.get(p.id)}"></i>` : `<i class="none"></i>`}` +
     `<span>${esc(p.name)}</span><small>${byRule.has(p.id) ? "dropped by name · " : ""}${esc(p.id)}</small></li>`).join("")
     : `<li>No named parts in this drawing: edit the source to remove shapes.</li>`;
+  renderPaint(parts);
   if (!$("srcbox").open || $("svgsrc").dataset.src !== d.src) { $("svgsrc").value = d.text; $("svgsrc").dataset.src = d.src; }
 }
+
+function renderPaint() {
+  $("paintbar").innerHTML = `<button class="ghost${ed.brush === null ? " on" : ""}" data-brush="">Remove / keep</button>` +
+    PALETTE.map((c) => `<button class="sw${ed.brush === c ? " on" : ""}" data-brush="${c}" style="background:${c}" title="paint parts that are one object"></button>`).join("") +
+    `<button class="ghost${ed.brush === "erase" ? " on" : ""}" data-brush="erase">Unpaint</button>`;
+  $("brushHint").textContent = ed.brush === null ? "click a part to remove it or bring it back"
+    : ed.brush === "erase" ? "click a painted part to unpaint it"
+    : "click a part to paint it: one colour is one object in every view";
+  // the objects: each colour and where it is painted, over the drawings on the cube's faces
+  const uses = new Map();
+  for (const [face, src] of Object.entries(ed.faces)) {
+    const d = ed.drawings.find((x) => x.src === src);
+    if (!d) continue;
+    let names = null;
+    for (const [id, c] of d.colors) {
+      if (d.drop.has(id)) continue;
+      names ??= new Map(partsOf(sanitize(d.text)).map((p) => [p.id, p.name]));
+      if (!uses.has(c)) uses.set(c, new Map());
+      const at = uses.get(c);
+      at.set(face, [...(at.get(face) || []), names.get(id) || id]);
+    }
+  }
+  $("objects").innerHTML = uses.size
+    ? [...uses].map(([c, at]) => {
+        const views = new Set([...at.keys()].map((f) => FACE_VIEW[f]));
+        return `<div class="${views.size < 2 ? "warn" : ""}"><i style="background:${c}"></i>` +
+          [...at].map(([f, n]) => `${f}: ${esc([...new Set(n)].join(", "))}`).join(" · ") +
+          (views.size < 2 ? " (paint it in another view too, to place it)" : "") + `</div>`;
+      }).join("")
+    : "No objects painted. Paint the same part the same colour in each view (the seat red everywhere, each leg its own colour): views are then lined up on those parts, and each object is built on its own.";
+}
+
+$("paintbar").onclick = (e) => {
+  const b = e.target.closest("button[data-brush]");
+  if (!b) return;
+  ed.brush = b.dataset.brush === "" ? null : b.dataset.brush;
+  renderPaint();
+};
 
 function togglePart(id) {
   const d = ed.drawings.find((x) => x.src === ed.sel);
   if (!d) return;
-  d.drop.has(id) ? d.drop.delete(id) : d.drop.add(id);
+  if (ed.brush === null) d.drop.has(id) ? d.drop.delete(id) : d.drop.add(id);
+  else if (ed.brush === "erase" || d.colors.get(id) === ed.brush) d.colors.delete(id);
+  else { d.colors.set(id, ed.brush); d.drop.delete(id); } // painting a part keeps it
   renderEditor();
 }
 
@@ -693,7 +745,7 @@ async function generateFace(face) {
     const j = await r.json().catch(() => ({}));
     if (!r.ok) { edMsg(esc(typeof j.detail === "string" ? j.detail : r.statusText), true); return; }
     const text = await (await fetch(j.url)).text();
-    ed.drawings.push({ ...j, text, original: text, drop: new Set(j.drop), rev: 0, edited: false });
+    ed.drawings.push({ ...j, text, original: text, drop: new Set(j.drop), colors: new Map(), rev: 0, edited: false });
     ed.faces[face] = j.src;
     if (ed.selFace === face) ed.sel = j.src;
     if (j.picture) $("edpics").insertAdjacentHTML("beforeend", `<figure><img src="${j.picture.url}" alt=""><figcaption>${esc(j.picture.label)}</figcaption></figure>`);
@@ -728,6 +780,7 @@ $("svgApply").onclick = () => {
   d.text = $("svgsrc").value; d.edited = d.text !== d.original; d.rev++;
   const ids = new Set(partsOf(sanitize(d.text)).map((p) => p.id));
   d.drop = new Set([...d.drop].filter((id) => ids.has(id)));
+  d.colors = new Map([...d.colors].filter(([id]) => ids.has(id)));
   edMsg("SVG source applied.");
   renderEditor();
 };
@@ -758,7 +811,8 @@ cubeCanvas.addEventListener("pointerup", (e) => {
 $("rebuild").onclick = async () => {
   const faces = Object.entries(ed.faces).map(([face, src]) => {
     const d = ed.drawings.find((x) => x.src === src);
-    return d.edited ? { face, svg: d.text, drop: [...d.drop] } : { face, src, drop: [...d.drop] };
+    const colors = Object.fromEntries(d.colors);
+    return d.edited ? { face, svg: d.text, drop: [...d.drop], colors } : { face, src, drop: [...d.drop], colors };
   });
   $("rebuild").disabled = true;
   try {

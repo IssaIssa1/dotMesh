@@ -179,6 +179,15 @@
   .parted details summary { cursor: pointer; color: var(--dim); font-size: 12.5px; margin-top: 10px; }
   .parted .row button { flex: none; }
   #rebuild { margin-top: 16px; width: 100%; font-size: 15px; padding: 11px; }
+  .paintbar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-bottom: 8px; }
+  .paintbar button { padding: 5px 9px; font-size: 12px; }
+  .paintbar .sw { width: 26px; height: 26px; padding: 0; border-radius: 50%; border: 2px solid transparent; }
+  .paintbar .sw.on, .paintbar button.on { outline: 2px solid var(--text); outline-offset: 2px; }
+  .objects { font-size: 12px; color: var(--dim); margin-bottom: 8px; }
+  .objects div { padding: 2px 0; }
+  .objects i, #partlist i { display: inline-block; width: 11px; height: 11px; border-radius: 50%; vertical-align: -1px; margin-right: 5px; }
+  .objects .warn { color: var(--warn); }
+  #partlist i.none { border: 1px dashed var(--dim); }
   .gen { display: flex; gap: 8px; margin-top: 10px; }
   .gen input { flex: 1; padding: 7px 9px; font-size: 12.5px; }
   .gen button { flex: none; font-size: 12.5px; padding: 7px 12px; }
@@ -232,10 +241,12 @@
       </div>
       <h4>Drawings: click one to put it on the <b id="selFaceName">front</b> face</h4>
       <div class="drawings" id="drawings"></div>
-      <h4>Parts of <b id="partsTitle">–</b>: click a part to remove it or bring it back</h4>
+      <h4>Parts of <b id="partsTitle">–</b>: <span id="brushHint">click a part to remove it or bring it back</span></h4>
       <div class="parted">
         <div id="partsvg"></div>
         <div>
+          <div class="paintbar" id="paintbar"></div>
+          <div class="objects" id="objects"></div>
           <ul id="partlist"></ul>
           <details id="srcbox"><summary>Edit the SVG source</summary>
             <textarea id="svgsrc" spellcheck="false"></textarea>
