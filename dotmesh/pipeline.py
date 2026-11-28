@@ -1,0 +1,330 @@
+"""One run: description -> spec -> views -> solid -> mesh + slices + report.
+
+Every artefact lands in runs/<id>/; status.json is rewritten at each stage so a UI can poll.
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import re
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Callable
+
+from PIL import Image
+
+from .config import Settings, get_settings
+from .espresso import prompts as esp_prompts
+from .espresso.client import EspressoClient, EspressoError, KeyExpired, UnsupportedRequest
+from .geometry import export, profile, slicing, solids
+from .llm.gemini import get_llm
+from .spec import Question, ShapeSpec, default_layer_height
+from .vision import silhouette
+
+SUPPORTED = {"axisymmetric", "prismatic"}
+RIM_PART = re.compile(r"\b(opening|interior|inside|rim|mouth)\b", re.I)
+
+
+class NeedsInput(Exception):
+    def __init__(self, question: str):
+        super().__init__(question)
+        self.question = question
+
+
+@dataclass
+class Candidate:
+    view: str
+    index: int
+    prompt: str
+    svg_file: str
+    png_file: str
+    gates: dict
+    sil: silhouette.Silhouette | None = None
+    verdict: dict | None = None
+
+    @property
+    def score(self) -> int:
+        return sum(1 for g in self.gates.values() if g.get("pass"))
+
+    @property
+    def passed(self) -> bool:
+        return all(g.get("pass") for g in self.gates.values())
+
+
+@dataclass
+class Run:
+    dir: Path
+    description: str
+    emit: Callable[[str, str], None] | None = None
+    events: list = field(default_factory=list)
+
+    def status(self, stage: str, message: str, **extra) -> None:
+        rec = {"ts": round(time.time(), 2), "stage": stage, "message": message, **extra}
+        self.events.append(rec)
+        (self.dir / "status.json").write_text(json.dumps({**rec, "events": self.events}, indent=1))
+        if self.emit:
+            self.emit(stage, message)
+
+
+def new_run_dir(settings: Settings, description: str) -> Path:
+    slug = re.sub(r"[^a-z0-9]+", "-", description.lower()).strip("-")[:40] or "object"
+    d = settings.runs_dir / f"{time.strftime('%Y%m%d-%H%M%S')}-{slug}"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def _aspect_gate(spec: ShapeSpec, view: str, sil: silhouette.Silhouette) -> dict:
+    """G6: drawn proportions vs the planner's estimate. Width/height for front and side,
+    width/depth for top."""
+    b = spec.bbox_mm
+    expected = {"front": b.W / b.H, "side": b.D / b.H, "top": b.W / b.D}[view]
+    ratio = sil.aspect / expected
+    return {"pass": 1 / 1.3 <= ratio <= 1.3, "drawn": round(sil.aspect, 3), "expected": round(expected, 3)}
+
+
+async def _try_view(run: Run, esp: EspressoClient, llm, spec: ShapeSpec, view: str,
+                    window: int = 2) -> tuple[Candidate | None, list[Candidate]]:
+    """Draw wordings `window` at a time and accept the first that passes every gate.
+    Drawings take 10 s to minutes, so waiting on one at a time is the slow path."""
+    tried: list[Candidate] = []
+    words = esp_prompts.wordings(spec, view)
+    pending: dict[asyncio.Task, int] = {}
+    nxt = 0
+
+    def launch():
+        nonlocal nxt
+        while nxt < len(words) and len(pending) < window:
+            run.status("draw", f"{view} view: drawing wording {nxt + 1} of {len(words)}", view=view)
+            pending[asyncio.create_task(esp.draw(words[nxt], log_path=run.dir / "calls.jsonl"))] = nxt
+            nxt += 1
+
+    launch()
+    try:
+        while pending:
+            done, _ = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+            for task in done:
+                i = pending.pop(task)
+                try:
+                    d = task.result()
+                except UnsupportedRequest:
+                    run.status("draw", f"{view} view: Espresso could not draw wording {i + 1}")
+                    continue
+                cand = await _evaluate(run, llm, spec, view, i, words[i], d.svg)
+                tried.append(cand)
+                if cand.passed:
+                    return cand, tried
+            launch()
+    finally:
+        for task in pending:
+            task.cancel()
+    return None, tried
+
+
+async def _evaluate(run: Run, llm, spec: ShapeSpec, view: str, i: int, prompt: str, svg: str) -> Candidate:
+    """Cheap deterministic gates first; the LLM visual check only if those pass."""
+    stem = f"{view}_{i}"
+    (run.dir / "views" / f"{stem}.svg").write_text(svg)
+    sil = silhouette.extract(svg, view)
+    gates = dict(sil.gates)
+    png_name = f"{stem}.png"
+    try:
+        png = silhouette.render_png(svg, long_side=768)
+        (run.dir / "views" / png_name).write_bytes(png)
+    except Exception:  # noqa: BLE001
+        png = b""
+    if sil.mask.size > 4:
+        Image.fromarray(sil.mask).save(run.dir / "masks" / f"{stem}.png")
+        gates["G6_aspect"] = _aspect_gate(spec, view, sil)
+        if spec.symmetry == "axisymmetric" and view == "front":
+            iou, _ = silhouette.mirror_iou(sil.mask)
+            gates["G5_mirror"] = {"pass": iou >= 0.92, "iou": round(iou, 3)}
+    cand = Candidate(view, i, prompt, f"views/{stem}.svg", f"views/{png_name}", gates, sil)
+    if not cand.passed:
+        failed = [k for k, g in gates.items() if not g.get("pass")]
+        run.status("gate", f"{view} view: wording {i + 1} failed {', '.join(failed)}")
+        return cand
+    if png:
+        run.status("judge", f"{view} view: checking wording {i + 1}")
+        v = await llm.judge(png, spec, view)
+        cand.verdict = v.model_dump()
+        cand.gates["G5_visual"] = {"pass": v.passed, "view_shown": v.view_shown, "reason": v.reason}
+        if not v.passed:
+            run.status("judge", f"{view} view: wording {i + 1} rejected ({v.reason[:120]})")
+    return cand
+
+
+async def run(description: str, *, spec: ShapeSpec | None = None, height_mm: float | None = None,
+              layer_mm: float | None = None, run_dir: Path | None = None,
+              emit: Callable[[str, str], None] | None = None) -> dict:
+    settings = get_settings()
+    rd = run_dir or new_run_dir(settings, description)
+    for sub in ("views", "masks"):
+        (rd / sub).mkdir(parents=True, exist_ok=True)
+    r = Run(rd, description, emit)
+    t0 = time.time()
+    result: dict = {"id": rd.name, "description": description, "status": "running"}
+
+    try:
+        llm = get_llm(settings)
+        esp = EspressoClient.shared(settings)
+
+        # 1-2. plan
+        if spec is None:
+            r.status("plan", "planning the shape")
+            constraints = []
+            if height_mm:
+                constraints.append(f"height {height_mm} mm")
+            if layer_mm:
+                constraints.append(f"layer height {layer_mm} mm")
+            planned = await llm.plan(description, "; ".join(constraints) or "none")
+            if isinstance(planned, Question):
+                r.status("needs_input", planned.question, done=True)
+                raise NeedsInput(planned.question)
+            spec = planned
+        if height_mm:
+            spec.bbox_mm.H = float(height_mm)
+        if layer_mm:
+            spec.layer_height_mm = float(layer_mm)
+        spec.layer_height_mm = spec.layer_height_mm or default_layer_height(spec.bbox_mm.H)
+        (rd / "spec.json").write_text(spec.model_dump_json(indent=1))
+        result["spec"] = spec.model_dump()
+        r.status("plan", f"{spec.symmetry}: {spec.object_phrase}")
+
+        if spec.symmetry not in SUPPORTED:
+            raise NotImplementedError(
+                f"'{spec.symmetry}' objects (three views + visual hull) are the next build step; "
+                f"this version handles {sorted(SUPPORTED)}")
+
+        # 3-5. draw + gates, all views in parallel; an isometric picture for the viewer alongside
+        async def reference():
+            try:
+                d = await esp.draw(esp_prompts.reference_prompt(spec), log_path=rd / "calls.jsonl")
+                (rd / "views" / "reference.svg").write_text(d.svg)
+                return "views/reference.svg"
+            except EspressoError:
+                return None
+
+        outcomes = await asyncio.gather(*(_try_view(r, esp, llm, spec, v) for v in spec.views))
+        # started only now so it never takes a request slot from a view; never blocks the solid
+        ref_task = asyncio.create_task(reference())
+        accepted: dict[str, Candidate] = {}
+        best_effort = []
+        result["candidates"] = {}
+        for view, (cand, tried) in zip(spec.views, outcomes):
+            result["candidates"][view] = [
+                {"index": c.index, "prompt": c.prompt, "svg": c.svg_file, "png": c.png_file,
+                 "gates": c.gates, "accepted": c is cand} for c in tried]
+            if cand is None:
+                usable = [c for c in tried if c.sil is not None and c.sil.mask.size > 4]
+                if not usable:
+                    raise RuntimeError(f"no usable drawing for the {view} view")
+                cand = max(usable, key=lambda c: c.score)
+                best_effort.append(f"{view} view: no candidate passed every gate; used wording {cand.index + 1}")
+            accepted[view] = cand
+
+        # 6. volume
+        r.status("volume", "building the solid")
+        notes: list[str] = []
+        if spec.symmetry == "axisymmetric":
+            c = accepted["front"]
+            prof = profile.radius_profile(c.sil.mask, spec.bbox_mm.H)
+            rim = any(RIM_PART.search(n or "") for n in c.sil.dropped)
+            prof, sq = profile.square_ends(prof, bottom_frac=0.08, top_frac=0.04 if rim else 0.0)
+            W = round(prof.drawn_aspect * spec.bbox_mm.H, 2)
+            spec.bbox_mm.W = spec.bbox_mm.D = W
+            notes.append(f"width {W} mm taken from the drawing; height {spec.bbox_mm.H} mm from the spec")
+            if sq.get("base_squared_mm"):
+                notes.append(f"base arc flattened over {sq['base_squared_mm']} mm so the object stands flat")
+            solid = solids.revolve(prof.z, prof.r, spec.interior)
+        else:  # prismatic
+            c = accepted["top"]
+            h, w = c.sil.mask.shape
+            long_mm = max(spec.bbox_mm.W, spec.bbox_mm.D)
+            W, D = (long_mm, long_mm * h / w) if w >= h else (long_mm * w / h, long_mm)
+            spec.bbox_mm.W, spec.bbox_mm.D = round(W, 2), round(D, 2)
+            notes.append(f"footprint {W:.1f} x {D:.1f} mm from the drawing's proportions")
+            contours = profile.mask_contours_mm(c.sil.mask, W, D)
+            solid = solids.extrude(contours, spec.bbox_mm.H, spec.interior)
+        notes += solid.notes
+        (rd / "spec.json").write_text(spec.model_dump_json(indent=1))
+
+        # 7. mesh
+        r.status("mesh", "meshing")
+        mesh = export.export(solid.manifold, rd)
+        mesh["gates"] = {"G8_mesh": {"pass": mesh["watertight"] and mesh["bodies"] == 1,
+                                     "watertight": mesh["watertight"], "bodies": mesh["bodies"]}}
+
+        # 8. slices
+        r.status("slice", f"cutting layers of {spec.layer_height_mm} mm")
+        manifest = slicing.slice_solid(solid.manifold, spec.layer_height_mm, rd / "slices", spec.digest())
+
+        status = "best_effort" if best_effort else "ok"
+        result.update({
+            "status": status,
+            "spec": spec.model_dump(),
+            "views": {v: {"svg": c.svg_file, "png": c.png_file, "prompt": c.prompt, "gates": c.gates}
+                      for v, c in accepted.items()},
+            "reference": None,
+            "mesh": mesh,
+            "slices": {"dir": "slices", "manifest": "slices/manifest.json",
+                       "layer_count": manifest["layer_count"], "gates": manifest["gates"]},
+            "notes": notes,
+            "best_effort": best_effort,
+            "seconds": round(time.time() - t0, 1),
+        })
+        (rd / "result.json").write_text(json.dumps(result, indent=1))
+        _write_report(rd, result)
+        r.status("done", f"{manifest['layer_count']} layers, {status}", done=True, result="result.json")
+
+        # the isometric picture is a bonus for the viewer: attach it when it arrives
+        try:
+            result["reference"] = await asyncio.wait_for(ref_task, timeout=150)
+        except asyncio.TimeoutError:
+            result["reference"] = None
+        if result["reference"]:
+            (rd / "result.json").write_text(json.dumps(result, indent=1))
+            r.status("done", f"{manifest['layer_count']} layers, {status}", done=True,
+                     result="result.json", reference=result["reference"])
+        return result
+
+    except NeedsInput:
+        raise
+    except KeyExpired as e:
+        r.status("error", "Espresso key expired: get a new one and update ESPRESSO_API_KEY in .env",
+                 done=True, error=str(e))
+        raise
+    except Exception as e:  # noqa: BLE001 - record any failure in the run, then re-raise
+        result.update({"status": "failed", "error": f"{type(e).__name__}: {e}"})
+        (rd / "result.json").write_text(json.dumps(result, indent=1, default=str))
+        r.status("error", str(e)[:300], done=True, error=type(e).__name__)
+        raise
+
+
+def _write_report(rd: Path, res: dict) -> None:
+    s = res["spec"]
+    lines = [
+        f"# {res['description']}", "",
+        f"Status: **{res['status']}** in {res['seconds']} s", "",
+        f"- Object phrase: {s['object_phrase']}",
+        f"- Symmetry: {s['symmetry']}, views: {', '.join(s['views'])}",
+        f"- Size: {s['bbox_mm']['W']} x {s['bbox_mm']['D']} x {s['bbox_mm']['H']} mm ({s['size_source']})",
+        f"- Interior: {s['interior']['type']}" + (f", wall {s['interior']['wall_mm']} mm" if s['interior']['type'] == 'hollow' else ""),
+        f"- Layers: {res['slices']['layer_count']} x {s['layer_height_mm']} mm", "",
+        "## Accepted views", "",
+    ]
+    for v, info in res["views"].items():
+        lines += [f"### {v}", f"Prompt: `{info['prompt']}`", "", f"![{v}]({info['png']})", "", "| Gate | Pass | Detail |", "| --- | --- | --- |"]
+        for g, d in info["gates"].items():
+            detail = ", ".join(f"{k}={val}" for k, val in d.items() if k != "pass")
+            lines.append(f"| {g} | {'yes' if d.get('pass') else 'NO'} | {detail} |")
+        lines.append("")
+    m = res["mesh"]
+    lines += ["## Mesh", "", f"- Watertight: {m['watertight']}, bodies: {m['bodies']}, triangles: {m['triangles']}",
+              f"- Volume: {m['volume_mm3']} mm3", ""]
+    g11 = res["slices"]["gates"]["G11_continuity"]["flagged_layers"]
+    if g11:
+        lines += [f"Layers with an area jump over 25 %: {g11}", ""]
+    if res["notes"] or res["best_effort"]:
+        lines += ["## Notes", ""] + [f"- {n}" for n in res["notes"] + res["best_effort"]]
+    (rd / "report.md").write_text("\n".join(lines) + "\n")
