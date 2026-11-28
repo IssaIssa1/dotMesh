@@ -193,9 +193,11 @@ function selectPlate(i) {
 
 // ---------- panels ----------
 function renderPanels(res, man) {
-  const figs = Object.entries(res.views).map(([v, info]) =>
-    `<figure><img src="/runs/${res.id}/${info.png}" alt="${v} view"><figcaption>${v} view (used for the shape)</figcaption></figure>`);
-  if (res.reference) figs.push(`<figure><img src="/runs/${res.id}/${res.reference}" alt="reference"><figcaption>reference picture</figcaption></figure>`);
+  const figs = [];
+  if (res.reference_image) figs.push(`<figure><img src="/runs/${res.id}/${res.reference_image}" alt="your photo"><figcaption>your photo</figcaption></figure>`);
+  figs.push(...Object.entries(res.views).map(([v, info]) =>
+    `<figure><img src="/runs/${res.id}/${info.png}" alt="${v} view"><figcaption>${v} view (${info.from_image ? "traced from your photo, " : ""}used for the shape)</figcaption></figure>`));
+  if (res.reference) figs.push(`<figure><img src="/runs/${res.id}/${res.reference}" alt="reference"><figcaption>${res.reference_image ? "Espresso's labelled drawing of your photo" : "reference picture"}</figcaption></figure>`);
   $("pics").innerHTML = figs.join("");
   $("dl").innerHTML = [
     [`/runs/${res.id}/mesh.stl`, "STL (print)"], [`/runs/${res.id}/mesh.glb`, "GLB (3D)"],
@@ -215,13 +217,64 @@ function log(text, cls = "") {
   $("log").prepend(li);
 }
 
+// ---------- reference photo ----------
+// Resized in the browser (long side 1600 px, JPEG on white) so a 12 MP phone photo uploads
+// fast and always lands under Espresso's 5 MB limit; the server checks it again.
+const PHOTO_HINT = $("photoHint").innerHTML;
+state.image = null;
+
+async function setPhoto(file) {
+  if (!file) return;
+  if (!file.type.startsWith("image/")) { log("That file is not a picture.", "err"); return; }
+  try {
+    const bmp = await createImageBitmap(file, { imageOrientation: "from-image" });
+    const k = Math.min(1, 1600 / Math.max(bmp.width, bmp.height));
+    const c = document.createElement("canvas");
+    c.width = Math.round(bmp.width * k);
+    c.height = Math.round(bmp.height * k);
+    const g = c.getContext("2d");
+    g.fillStyle = "#fff"; // a transparent product shot becomes white, not black
+    g.fillRect(0, 0, c.width, c.height);
+    g.drawImage(bmp, 0, 0, c.width, c.height);
+    state.image = c.toDataURL("image/jpeg", 0.9);
+  } catch {
+    log("That picture could not be read; try a PNG, JPEG or WebP.", "err");
+    return;
+  }
+  $("photoPrev").src = state.image;
+  $("photoPrev").hidden = $("photoClear").hidden = false;
+  $("photoHint").innerHTML = `<b>${esc(file.name || "pasted photo")}</b>: the solid copies this object. Words are optional now.`;
+}
+
+function clearPhoto() {
+  state.image = null;
+  $("photo").value = "";
+  $("photoPrev").hidden = $("photoClear").hidden = true;
+  $("photoHint").innerHTML = PHOTO_HINT;
+}
+
+$("photo").onchange = (e) => setPhoto(e.target.files[0]);
+$("photoClear").onclick = (e) => { e.preventDefault(); clearPhoto(); };
+$("photoBox").addEventListener("dragover", (e) => { e.preventDefault(); $("photoBox").classList.add("drag"); });
+$("photoBox").addEventListener("dragleave", () => $("photoBox").classList.remove("drag"));
+$("photoBox").addEventListener("drop", (e) => {
+  e.preventDefault();
+  $("photoBox").classList.remove("drag");
+  setPhoto(e.dataTransfer.files[0]);
+});
+document.addEventListener("paste", (e) => {
+  const f = [...(e.clipboardData?.files || [])].find((x) => x.type.startsWith("image/"));
+  if (f) { e.preventDefault(); setPhoto(f); }
+});
+
 async function generate() {
   const description = $("desc").value.trim();
-  if (!description) return;
+  if (!description && !state.image) return;
   $("go").disabled = true;
   $("log").innerHTML = "";
-  log(`“${description}”`);
+  log(state.image ? (description ? `“${description}” + your photo` : "your photo") : `“${description}”`);
   const body = { description };
+  if (state.image) body.image = state.image;
   if (+$("height").value) body.height_mm = +$("height").value;
   if (+$("layerh").value) body.layer_mm = +$("layerh").value;
   try {

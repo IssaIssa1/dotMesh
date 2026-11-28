@@ -16,7 +16,8 @@ from PIL import Image
 
 from .config import Settings, get_settings
 from .espresso import prompts as esp_prompts
-from .espresso.client import EspressoClient, EspressoError, KeyExpired, UnsupportedRequest
+from .espresso.client import EspressoClient, EspressoError, ImageRejected, KeyExpired, UnsupportedRequest
+from .espresso.reference_image import ReferenceImage
 from .geometry import export, hull, profile, slicing, solids
 from .llm.gemini import get_llm
 from .spec import Question, ShapeSpec, default_layer_height
@@ -43,6 +44,8 @@ class Candidate:
     sil: silhouette.Silhouette | None = None
     verdict: dict | None = None
     call_id: str = ""
+    label: str = ""  # "wording 2", or "the photo" for the drawing of the reference image
+    from_image: bool = False
 
     @property
     def score(self) -> int:
@@ -85,20 +88,30 @@ def _aspect_gate(spec: ShapeSpec, view: str, sil: silhouette.Silhouette) -> dict
 
 
 async def _try_view(run: Run, esp: EspressoClient, llm, spec: ShapeSpec, view: str,
-                    window: int = 2) -> tuple[Candidate | None, list[Candidate]]:
-    """Draw wordings `window` at a time and accept the first that passes every gate.
-    Drawings take 10 s to minutes, so waiting on one at a time is the slow path."""
+                    window: int = 2, image: ReferenceImage | None = None) -> tuple[Candidate | None, list[Candidate]]:
+    """Draw candidates `window` at a time and accept the first that passes every gate.
+    Drawings take 10 s to minutes, so waiting on one at a time is the slow path.
+
+    The user's reference image goes first, but only for the view it shows straight on:
+    Espresso draws a picture from its own viewpoint whatever the words ask. The wordings
+    stay behind it, so a photo drawing that fails a gate falls back to words."""
     tried: list[Candidate] = []
     words = esp_prompts.wordings(spec, view)
+    # (prompt, image, label for messages, tag for the call log)
+    sources: list[tuple[str, ReferenceImage | None, str, str]] = [
+        (w, None, f"wording {n + 1}", f"{view} · wording {n + 1}") for n, w in enumerate(words)]
+    if image is not None and spec.reference_view == view:
+        sources.insert(0, (esp_prompts.image_prompt(spec), image, "the photo", f"{view} · from your photo"))
     pending: dict[asyncio.Task, int] = {}
     nxt = 0
 
     def launch():
         nonlocal nxt
-        while nxt < len(words) and len(pending) < window:
-            run.status("draw", f"{view} view: drawing wording {nxt + 1} of {len(words)}", view=view)
-            pending[asyncio.create_task(
-                esp.draw(words[nxt], run_dir=run.dir, tag=f"{view} · wording {nxt + 1}"))] = nxt
+        while nxt < len(sources) and len(pending) < window:
+            prompt, img, label, tag = sources[nxt]
+            run.status("draw", f"{view} view: drawing from your photo" if img else
+                       f"{view} view: drawing {label} of {len(words)}", view=view)
+            pending[asyncio.create_task(esp.draw(prompt, image=img, run_dir=run.dir, tag=tag))] = nxt
             nxt += 1
 
     launch()
@@ -107,12 +120,15 @@ async def _try_view(run: Run, esp: EspressoClient, llm, spec: ShapeSpec, view: s
             done, _ = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
             for task in done:
                 i = pending.pop(task)
+                prompt, img, label, _ = sources[i]
                 try:
                     d = task.result()
-                except UnsupportedRequest:
-                    run.status("draw", f"{view} view: Espresso could not draw wording {i + 1}")
+                except (UnsupportedRequest, ImageRejected) as e:
+                    run.status("draw", f"{view} view: Espresso could not draw {label}"
+                               + (f" ({e.message[:120]})" if img else ""))
                     continue
-                cand = await _evaluate(run, llm, spec, view, i, words[i], d.svg, d.call_id)
+                cand = await _evaluate(run, llm, spec, view, i, prompt, d.svg, d.call_id,
+                                       label=label, from_image=img is not None)
                 tried.append(cand)
                 if cand.passed:
                     _record(run, {"event": "accepted", "call_id": cand.call_id, "view": view})
@@ -131,10 +147,12 @@ def _record(run: Run, rec: dict) -> None:
 
 
 async def _evaluate(run: Run, llm, spec: ShapeSpec, view: str, i: int, prompt: str, svg: str,
-                    call_id: str = "") -> Candidate:
-    cand = await _evaluate_inner(run, llm, spec, view, i, prompt, svg)
+                    call_id: str = "", label: str = "", from_image: bool = False) -> Candidate:
+    label = label or f"wording {i + 1}"
+    cand = await _evaluate_inner(run, llm, spec, view, i, prompt, svg, label, from_image)
     cand.call_id = call_id
     _record(run, {"event": "evaluated", "call_id": call_id, "view": view, "wording": i + 1,
+                  "label": label, "from_image": from_image,
                   "gates": cand.gates, "verdict": cand.verdict, "passed": cand.passed,
                   "mask": f"masks/{view}_{i}.png" if (run.dir / "masks" / f"{view}_{i}.png").exists() else None,
                   "render": cand.png_file, "parts": cand.sil.parts if cand.sil else [],
@@ -142,7 +160,8 @@ async def _evaluate(run: Run, llm, spec: ShapeSpec, view: str, i: int, prompt: s
     return cand
 
 
-async def _evaluate_inner(run: Run, llm, spec: ShapeSpec, view: str, i: int, prompt: str, svg: str) -> Candidate:
+async def _evaluate_inner(run: Run, llm, spec: ShapeSpec, view: str, i: int, prompt: str, svg: str,
+                          label: str, from_image: bool) -> Candidate:
     """Cheap deterministic gates first; the LLM visual check only if those pass."""
     stem = f"{view}_{i}"
     (run.dir / "views" / f"{stem}.svg").write_text(svg)
@@ -165,31 +184,40 @@ async def _evaluate_inner(run: Run, llm, spec: ShapeSpec, view: str, i: int, pro
             iou = hull.view_mirror_iou(sil.mask, ia)
             gates["G5_mirror"] = {"pass": iou >= 0.85, "iou": round(iou, 3),
                                   "about": "left-right" if ia == 1 else "top-bottom"}
-    cand = Candidate(view, i, prompt, f"views/{stem}.svg", f"views/{png_name}", gates, sil)
+    cand = Candidate(view, i, prompt, f"views/{stem}.svg", f"views/{png_name}", gates, sil,
+                     label=label, from_image=from_image)
     if not cand.passed:
         failed = [k for k, g in gates.items() if not g.get("pass")]
-        run.status("gate", f"{view} view: wording {i + 1} failed {', '.join(failed)}")
+        run.status("gate", f"{view} view: {label} failed {', '.join(failed)}")
         return cand
     if png:
-        run.status("judge", f"{view} view: checking wording {i + 1}")
-        v = await llm.judge(png, spec, view)
+        run.status("judge", f"{view} view: checking {label}")
+        v = await llm.judge(png, spec, view, from_image=from_image)
         cand.verdict = v.model_dump()
         cand.gates["G5_visual"] = {"pass": v.passed, "view_shown": v.view_shown, "reason": v.reason}
         if not v.passed:
-            run.status("judge", f"{view} view: wording {i + 1} rejected ({v.reason[:120]})")
+            run.status("judge", f"{view} view: {label} rejected ({v.reason[:120]})")
     return cand
 
 
 async def run(description: str, *, spec: ShapeSpec | None = None, height_mm: float | None = None,
               layer_mm: float | None = None, run_dir: Path | None = None,
-              emit: Callable[[str, str], None] | None = None) -> dict:
+              emit: Callable[[str, str], None] | None = None,
+              image: ReferenceImage | None = None) -> dict:
+    """`image` is a reference photo of the user's own object: the planner sees it, the view
+    it shows straight on is drawn from it, and the viewer gets a labelled drawing of it.
+    The description may then be empty."""
     settings = get_settings()
-    rd = run_dir or new_run_dir(settings, description)
+    rd = run_dir or new_run_dir(settings, description or "from photo")
     for sub in ("views", "masks"):
         (rd / sub).mkdir(parents=True, exist_ok=True)
     r = Run(rd, description, emit)
     t0 = time.time()
     result: dict = {"id": rd.name, "description": description, "status": "running"}
+    if image is not None:
+        name = "reference_image." + {"image/png": "png", "image/webp": "webp"}.get(image.mime, "jpg")
+        (rd / name).write_bytes(image.data)
+        result["reference_image"] = name
 
     try:
         llm = get_llm(settings)
@@ -203,7 +231,7 @@ async def run(description: str, *, spec: ShapeSpec | None = None, height_mm: flo
                 constraints.append(f"height {height_mm} mm")
             if layer_mm:
                 constraints.append(f"layer height {layer_mm} mm")
-            planned = await llm.plan(description, "; ".join(constraints) or "none")
+            planned = await llm.plan(description, "; ".join(constraints) or "none", image=image)
             if isinstance(planned, Question):
                 r.status("needs_input", planned.question, done=True)
                 raise NeedsInput(planned.question)
@@ -215,7 +243,13 @@ async def run(description: str, *, spec: ShapeSpec | None = None, height_mm: flo
         spec.layer_height_mm = spec.layer_height_mm or default_layer_height(spec.bbox_mm.H)
         (rd / "spec.json").write_text(spec.model_dump_json(indent=1))
         result["spec"] = spec.model_dump()
+        if not description:  # photo only: name the run after what the planner saw
+            description = r.description = result["description"] = spec.object_phrase
         r.status("plan", f"{spec.symmetry}: {spec.object_phrase}")
+        if image is not None:
+            r.status("plan", f"your photo shows the {spec.reference_view} view: that view is drawn from it first"
+                     if spec.reference_view else
+                     "your photo is not a straight-on view of a needed side: it shapes the plan, the views are drawn from words")
 
         if spec.symmetry not in SUPPORTED:
             raise NotImplementedError(
@@ -225,13 +259,17 @@ async def run(description: str, *, spec: ShapeSpec | None = None, height_mm: flo
         # 3-5. draw + gates, all views in parallel; an isometric picture for the viewer alongside
         async def reference():
             try:
-                d = await esp.draw(esp_prompts.reference_prompt(spec), run_dir=rd, tag="reference picture")
+                if image is not None:  # the documented use: a labelled drawing of your own thing
+                    d = await esp.draw(spec.object_phrase, image=image, labels=True, run_dir=rd,
+                                       tag="reference picture · from your photo")
+                else:
+                    d = await esp.draw(esp_prompts.reference_prompt(spec), run_dir=rd, tag="reference picture")
                 (rd / "views" / "reference.svg").write_text(d.svg)
                 return "views/reference.svg"
             except EspressoError:
                 return None
 
-        outcomes = await asyncio.gather(*(_try_view(r, esp, llm, spec, v) for v in spec.views))
+        outcomes = await asyncio.gather(*(_try_view(r, esp, llm, spec, v, image=image) for v in spec.views))
         # started only now so it never takes a request slot from a view; never blocks the solid
         ref_task = asyncio.create_task(reference())
         accepted: dict[str, Candidate] = {}
@@ -239,15 +277,15 @@ async def run(description: str, *, spec: ShapeSpec | None = None, height_mm: flo
         result["candidates"] = {}
         for view, (cand, tried) in zip(spec.views, outcomes):
             result["candidates"][view] = [
-                {"index": c.index, "prompt": c.prompt, "svg": c.svg_file, "png": c.png_file,
-                 "gates": c.gates, "accepted": c is cand} for c in tried]
+                {"index": c.index, "label": c.label, "from_image": c.from_image, "prompt": c.prompt,
+                 "svg": c.svg_file, "png": c.png_file, "gates": c.gates, "accepted": c is cand} for c in tried]
             if cand is None:
                 usable = [c for c in tried if c.sil is not None and c.sil.mask.size > 4]
                 if not usable:
                     raise RuntimeError(f"no usable drawing for the {view} view")
                 cand = max(usable, key=lambda c: c.score)
                 _record(r, {"event": "accepted", "call_id": cand.call_id, "view": view, "best_effort": True})
-                best_effort.append(f"{view} view: no candidate passed every gate; used wording {cand.index + 1}")
+                best_effort.append(f"{view} view: no candidate passed every gate; used {cand.label}")
             accepted[view] = cand
 
         # 6. volume
@@ -309,8 +347,8 @@ async def run(description: str, *, spec: ShapeSpec | None = None, height_mm: flo
         result.update({
             "status": status,
             "spec": spec.model_dump(),
-            "views": {v: {"svg": c.svg_file, "png": c.png_file, "prompt": c.prompt, "gates": c.gates}
-                      for v, c in accepted.items()},
+            "views": {v: {"svg": c.svg_file, "png": c.png_file, "prompt": c.prompt, "gates": c.gates,
+                          "from_image": c.from_image} for v, c in accepted.items()},
             "reference": None,
             "mesh": mesh,
             "volume": volume or None,
@@ -357,11 +395,16 @@ def _write_report(rd: Path, res: dict) -> None:
         f"- Symmetry: {s['symmetry']}, views: {', '.join(s['views'])}",
         f"- Size: {s['bbox_mm']['W']} x {s['bbox_mm']['D']} x {s['bbox_mm']['H']} mm ({s['size_source']})",
         f"- Interior: {s['interior']['type']}" + (f", wall {s['interior']['wall_mm']} mm" if s['interior']['type'] == 'hollow' else ""),
-        f"- Layers: {res['slices']['layer_count']} x {s['layer_height_mm']} mm", "",
-        "## Accepted views", "",
+        f"- Layers: {res['slices']['layer_count']} x {s['layer_height_mm']} mm",
     ]
+    if res.get("reference_image"):
+        traced = [v for v, info in res["views"].items() if info.get("from_image")]
+        lines.append(f"- Reference photo: [{res['reference_image']}]({res['reference_image']}), "
+                     + (f"traced for the {traced[0]} view" if traced else "used for the plan only"))
+    lines += ["", "## Accepted views", ""]
     for v, info in res["views"].items():
-        lines += [f"### {v}", f"Prompt: `{info['prompt']}`", "", f"![{v}]({info['png']})", "", "| Gate | Pass | Detail |", "| --- | --- | --- |"]
+        src = " (drawn from the reference photo)" if info.get("from_image") else ""
+        lines += [f"### {v}", f"Prompt{src}: `{info['prompt']}`", "", f"![{v}]({info['png']})", "", "| Gate | Pass | Detail |", "| --- | --- | --- |"]
         for g, d in info["gates"].items():
             detail = ", ".join(f"{k}={val}" for k, val in d.items() if k != "pass")
             lines.append(f"| {g} | {'yes' if d.get('pass') else 'NO'} | {detail} |")

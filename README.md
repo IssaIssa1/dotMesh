@@ -1,8 +1,8 @@
 # dotMesh
 
-Describe an object in words. F13 Espresso draws it, geometry code turns the drawing into a
-watertight solid, and the solid is cut into one SVG per layer, ready to 3D print (STL) or to
-laser-cut and stack.
+Describe an object in words, or photograph your own. F13 Espresso draws it, geometry code
+turns the drawing into a watertight solid, and the solid is cut into one SVG per layer, ready
+to 3D print (STL) or to laser-cut and stack.
 
 ## Run it
 
@@ -16,18 +16,45 @@ Command line, without the web app:
 
 ```sh
 .venv/bin/python -m dotmesh "a ceramic vase with a narrow neck" --height 250 --layer 2.5
+.venv/bin/python -m dotmesh --image my_vase.jpg --height 180        # from a photo; words optional
 ```
 
+In the web app, drop, paste or pick a photo under the description.
+
 Each run writes `runs/<id>/`: `spec.json`, the drawings in `views/`, `masks/`, `mesh.stl`,
-`mesh.glb`, `slices/` (one SVG per layer plus `manifest.json`), `report.md` and `calls.jsonl`.
+`mesh.glb`, `slices/` (one SVG per layer plus `manifest.json`), `report.md` and `calls.jsonl`,
+plus `reference_image.jpg` when a photo was given.
+
+## From a photo
+
+Espresso takes one reference image per request (PNG, JPEG or WebP, up to 5 MB, as a base64
+data URL) and returns a drawing of that picture. Any picture Pillow reads is accepted: it is
+rotated upright from its EXIF tag, put on white if transparent, scaled to 1600 px and sent as
+a JPEG. A photo is used three ways:
+
+- **Plan**: Gemini sees the photo, so the object phrase, symmetry and proportions describe
+  your object rather than a typical one. It also says which view, if any, the photo shows
+  straight on (`reference_view`).
+- **Trace**: that one view is drawn from the photo first and goes through the same gates as
+  any drawing. With a picture attached, Espresso draws from the picture's own viewpoint
+  and ignores view words (probe, 2026-11-28: "front", "side" and "top" with a three-quarter
+  photo all came back as the same three-quarter drawing). So a photo can stand in for one
+  view only, and only when it is taken level and straight on. Other views, and a photo that
+  fails a gate, are drawn from words.
+- **Show**: the viewer's picture is Espresso's labelled drawing of your photo.
+
+Round things photograph best: a level, side-on photo of a vase or bottle is its whole shape.
+Use one object on a plain background.
 
 Tests: `.venv/bin/python -m pytest -q tests`
 
 ## How it works
 
-1. **Plan**: Gemini writes a shape spec: object phrase, symmetry class, size, wall, layer height.
+1. **Plan**: Gemini writes a shape spec: object phrase, symmetry class, size, wall, layer height
+   (and, with a photo, the view it shows).
 2. **Draw**: Espresso draws the views the symmetry class needs, from fixed templates. Two
-   wordings are drawn at a time; the first that passes every gate is used.
+   wordings are drawn at a time; the first that passes every gate is used. A photo's view
+   is traced from the photo first.
 3. **Silhouette**: every part of the SVG is recoloured black and rendered; parts such as rim
    ellipses and shadows are dropped by name; hairline seams between parts are closed.
 4. **Gates**: render, clean background, one object, framing, proportions, mirror symmetry,

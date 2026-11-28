@@ -13,9 +13,10 @@ from pathlib import Path
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 from .config import ROOT, get_settings
+from .espresso import reference_image
 from .pipeline import NeedsInput, new_run_dir, run
 
 settings = get_settings()
@@ -25,9 +26,18 @@ _tasks: dict[str, asyncio.Task] = {}
 
 
 class GenerateRequest(BaseModel):
-    description: str = Field(min_length=2, max_length=300)
+    description: str = Field(default="", max_length=300)
     height_mm: float | None = Field(default=None, gt=0, le=2000)
     layer_mm: float | None = Field(default=None, gt=0, le=50)
+    # a reference photo of the user's own object, as a data URL (data:image/...;base64,...)
+    image: str | None = Field(default=None, max_length=36_000_000)
+
+    @model_validator(mode="after")
+    def _something_to_draw(self) -> "GenerateRequest":
+        self.description = self.description.strip()
+        if len(self.description) < 2 and not self.image:
+            raise ValueError("describe the object or attach a photo of it")
+        return self
 
 
 def _run_dir(run_id: str) -> Path:
@@ -39,12 +49,19 @@ def _run_dir(run_id: str) -> Path:
 
 @app.post("/api/generate")
 async def generate(req: GenerateRequest):
-    rd = new_run_dir(settings, req.description)
+    image = None
+    if req.image:
+        try:  # checked before the run starts, so a bad picture is a 400 with the reason
+            image = reference_image.from_data_url(req.image)
+        except reference_image.BadImage as e:
+            raise HTTPException(400, f"reference photo: {e}") from e
+    rd = new_run_dir(settings, req.description or "from photo")
     (rd / "status.json").write_text(json.dumps({"stage": "queued", "message": "starting", "events": []}))
 
     async def job():
         try:
-            await run(req.description, height_mm=req.height_mm, layer_mm=req.layer_mm, run_dir=rd)
+            await run(req.description, height_mm=req.height_mm, layer_mm=req.layer_mm, run_dir=rd,
+                      image=image)
         except NeedsInput:
             pass  # status.json already holds the question
         except Exception:  # noqa: BLE001 - status.json already holds the error
@@ -65,7 +82,7 @@ async def list_runs():
         item = {"id": d.name}
         if res.exists():
             r = json.loads(res.read_text())
-            item.update(status=r.get("status"), description=r.get("description"),
+            item.update(status=r.get("status"), description=r.get("description"), photo=bool(r.get("reference_image")),
                         thumb=(r.get("reference") or next(iter((r.get("views") or {}).values()), {}).get("png")))
         elif st.exists():
             s = json.loads(st.read_text())

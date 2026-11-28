@@ -48,6 +48,14 @@ def wordings(spec: ShapeSpec, view: str, critic_hint: str | None = None) -> list
     return out
 
 
+def image_prompt(spec: ShapeSpec) -> str:
+    """Words sent beside the user's reference image. With a picture attached Espresso draws
+    the picture from its own viewpoint and ignores view words (probe, 2026-11-28: "front
+    elevation", "side elevation" and "top view" with a three-quarter photo all came back as
+    the same three-quarter drawing), so the words only say what the object is."""
+    return f"{spec.object_phrase}, {_TAIL}"
+
+
 def reference_prompt(spec: ShapeSpec) -> str:
     """Isometric picture for the critic and for the viewer; never used for geometry."""
     return f"{spec.object_phrase}, isometric view from the front right, plain white background, no shadow, no text"

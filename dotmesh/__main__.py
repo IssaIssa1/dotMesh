@@ -1,4 +1,5 @@
-"""CLI: python -m dotmesh "a red ceramic vase" [--height 250] [--layer 2.5] [--spec spec.json]"""
+"""CLI: python -m dotmesh "a red ceramic vase" [--height 250] [--layer 2.5] [--spec spec.json]
+         python -m dotmesh --image my_vase.jpg ["my vase"]"""
 from __future__ import annotations
 
 import argparse
@@ -7,21 +8,33 @@ import json
 import sys
 from pathlib import Path
 
+from .espresso import reference_image
 from .pipeline import NeedsInput, run
 from .spec import ShapeSpec
 
 
 def main() -> int:
     ap = argparse.ArgumentParser(prog="dotmesh", description="Describe an object, get a 3D mesh and SVG slices.")
-    ap.add_argument("description")
+    ap.add_argument("description", nargs="?", default="",
+                    help="what the object is; optional with --image")
+    ap.add_argument("--image", type=Path,
+                    help="reference photo of your own object (PNG, JPEG or WebP; one thing, plain background)")
     ap.add_argument("--height", type=float, help="object height in mm")
     ap.add_argument("--layer", type=float, help="layer height in mm")
     ap.add_argument("--spec", type=Path, help="skip the planner and use this spec.json")
     a = ap.parse_args()
+    if not a.description.strip() and not a.image:
+        ap.error("describe the object, or give --image")
 
+    image = None
+    if a.image:
+        try:
+            image = reference_image.load(a.image.read_bytes())
+        except (OSError, reference_image.BadImage) as e:
+            ap.error(f"--image {a.image}: {e}")
     spec = ShapeSpec(**json.loads(a.spec.read_text())) if a.spec else None
     try:
-        res = asyncio.run(run(a.description, spec=spec, height_mm=a.height, layer_mm=a.layer,
+        res = asyncio.run(run(a.description.strip(), spec=spec, height_mm=a.height, layer_mm=a.layer, image=image,
                               emit=lambda stage, msg: print(f"[{stage}] {msg}", flush=True)))
     except NeedsInput as q:
         print(f"Question: {q.question}")

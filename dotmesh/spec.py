@@ -58,6 +58,10 @@ class ShapeSpec(BaseModel):
     parts: list[Part] = []
     notes: str = ""
     revision_note: str | None = None
+    # The view the user's reference image shows straight on, if any. Espresso draws a
+    # picture from the picture's own viewpoint whatever the words ask, so only this view
+    # can be drawn from it; the others are drawn from words.
+    reference_view: View | None = None
 
     @model_validator(mode="after")
     def _derive(self) -> "ShapeSpec":
@@ -74,6 +78,10 @@ class ShapeSpec(BaseModel):
                 self.views = ["front", "top"]  # type: ignore[assignment]
             elif not self.mirror_axis:
                 self.mirror_axis = "x"
+        if self.reference_view and self.reference_view not in self.views:
+            # a round object looks the same from the side as from the front
+            same = {"axisymmetric": "front"}.get(self.symmetry)
+            self.reference_view = same if self.reference_view == "side" else None  # type: ignore[assignment]
         if self.interior.type == "hollow" and not self.interior.wall_mm:
             self.interior.wall_mm = max(1.0, round(min(self.bbox_mm.W, self.bbox_mm.D) * 0.04, 1))
         return self
