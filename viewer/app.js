@@ -219,27 +219,55 @@ function log(text, cls = "") {
 
 // ---------- reference photo ----------
 // Resized in the browser (long side 1600 px, JPEG on white) so a 12 MP phone photo uploads
-// fast and always lands under Espresso's 5 MB limit; the server checks it again.
+// fast and always lands under Espresso's 5 MB limit; the server checks it again. A picture
+// the browser cannot decode (an iPhone's HEIC, outside Safari) is converted by the server.
 const PHOTO_HINT = $("photoHint").innerHTML;
+const HEIC_NAME = /\.(heic|heif)$/i;
 state.image = null;
+
+// Chrome can leave a HEIC file's type blank, so the name counts too.
+const isPicture = (file) => file.type.startsWith("image/") || HEIC_NAME.test(file.name || "");
+
+async function jpegInBrowser(file) {
+  const bmp = await createImageBitmap(file, { imageOrientation: "from-image" });
+  const k = Math.min(1, 1600 / Math.max(bmp.width, bmp.height));
+  const c = document.createElement("canvas");
+  c.width = Math.round(bmp.width * k);
+  c.height = Math.round(bmp.height * k);
+  const g = c.getContext("2d");
+  g.fillStyle = "#fff"; // a transparent product shot becomes white, not black
+  g.fillRect(0, 0, c.width, c.height);
+  g.drawImage(bmp, 0, 0, c.width, c.height);
+  return c.toDataURL("image/jpeg", 0.9);
+}
+
+const readAsDataURL = (file) => new Promise((ok, fail) => {
+  const r = new FileReader();
+  r.onload = () => ok(r.result);
+  r.onerror = () => fail(r.error);
+  r.readAsDataURL(file);
+});
+
+async function jpegOnServer(file) {
+  const r = await fetch("/api/photo", { method: "POST", headers: { "Content-Type": "application/json" },
+                                        body: JSON.stringify({ image: await readAsDataURL(file) }) });
+  if (!r.ok) throw new Error((await r.json().catch(() => ({}))).detail || r.statusText);
+  return (await r.json()).image;
+}
 
 async function setPhoto(file) {
   if (!file) return;
-  if (!file.type.startsWith("image/")) { log("That file is not a picture.", "err"); return; }
+  if (!isPicture(file)) { log("That file is not a picture.", "err"); return; }
   try {
-    const bmp = await createImageBitmap(file, { imageOrientation: "from-image" });
-    const k = Math.min(1, 1600 / Math.max(bmp.width, bmp.height));
-    const c = document.createElement("canvas");
-    c.width = Math.round(bmp.width * k);
-    c.height = Math.round(bmp.height * k);
-    const g = c.getContext("2d");
-    g.fillStyle = "#fff"; // a transparent product shot becomes white, not black
-    g.fillRect(0, 0, c.width, c.height);
-    g.drawImage(bmp, 0, 0, c.width, c.height);
-    state.image = c.toDataURL("image/jpeg", 0.9);
+    state.image = await jpegInBrowser(file);
   } catch {
-    log("That picture could not be read; try a PNG, JPEG or WebP.", "err");
-    return;
+    try {
+      log(`Converting ${file.name || "the photo"}: this browser cannot open it`);
+      state.image = await jpegOnServer(file);
+    } catch (e) {
+      log(`That picture could not be read (${e.message}); try a PNG, JPEG, WebP or HEIC.`, "err");
+      return;
+    }
   }
   $("photoPrev").src = state.image;
   $("photoPrev").hidden = $("photoClear").hidden = false;

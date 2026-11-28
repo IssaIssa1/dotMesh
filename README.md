@@ -28,9 +28,11 @@ plus `reference_image.jpg` when a photo was given.
 ## From a photo
 
 Espresso takes one reference image per request (PNG, JPEG or WebP, up to 5 MB, as a base64
-data URL) and returns a drawing of that picture. Any picture Pillow reads is accepted: it is
-rotated upright from its EXIF tag, put on white if transparent, scaled to 1600 px and sent as
-a JPEG. A photo is used three ways:
+data URL) and returns a drawing of that picture. Any picture Pillow reads is accepted,
+including an iPhone's HEIC (through pillow-heif): it is rotated upright from its EXIF tag,
+put on white if transparent, scaled to 1600 px and sent as a JPEG. The web app shrinks the
+photo in the browser; a picture the browser cannot open (HEIC outside Safari) goes to
+`/api/photo`, which returns that JPEG. A photo is used three ways:
 
 - **Plan**: Gemini sees the photo, so the object phrase, symmetry and proportions describe
   your object rather than a typical one. It also says which view, if any, the photo shows
