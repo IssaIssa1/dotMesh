@@ -6,6 +6,7 @@ import base64
 import hashlib
 import json
 import time
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -37,6 +38,7 @@ class Drawing:
     cached: bool
     secs: float
     key: str  # cache hash
+    call_id: str = ""  # id in <run>/calls.jsonl
 
 
 class EspressoClient:
@@ -71,21 +73,26 @@ class EspressoClient:
         return hashlib.sha256(body.encode()).hexdigest()[:20]
 
     async def draw(self, prompt: str, *, photo: bool = False, labels: bool = False,
-                   log_path: Path | None = None) -> Drawing:
+                   run_dir: Path | None = None, tag: str = "") -> Drawing:
         key = self.cache_key(prompt, photo, labels)
-        svg_p, png_p = self._cache / f"{key}.svg", self._cache / f"{key}.png"
+        body = {"model": self._s.espresso_model, "messages": [{"role": "user", "content": prompt}],
+                "labels": labels, "photo": photo}
+        trace = CallTrace(run_dir, prompt, tag, body, key)
+        svg_p, png_p, json_p = (self._cache / f"{key}.{ext}" for ext in ("svg", "png", "json"))
         if svg_p.exists() and (not photo or png_p.exists()):
-            d = Drawing(prompt, svg_p.read_text(), png_p.read_bytes() if photo else None, True, 0.0, key)
-            self._log(log_path, prompt, 200, 0.0, True, key)
-            return d
+            svg = svg_p.read_text()
+            photo_png = png_p.read_bytes() if photo else None
+            trace.end(200, source="local-cache", svg=svg, photo=photo_png,
+                      response=json.loads(json_p.read_text()) if json_p.exists() else None)
+            return Drawing(prompt, svg, photo_png, True, 0.0, key, trace.id)
 
-        t0 = time.monotonic()
         attempt_5xx = 0
         while True:
             try:
                 async with self._sem:
                     async with self._limiter:
                         pass
+                    trace.sent()
                     resp = await self._client.chat.completions.create(
                         model=self._s.espresso_model,
                         messages=[{"role": "user", "content": prompt}],
@@ -95,49 +102,123 @@ class EspressoClient:
             except openai.APIStatusError as e:
                 status = e.status_code
                 code = getattr(e, "code", None)
+                err_body = _safe_text(e.response)
                 if status == 429:
                     wait = float(e.response.headers.get("retry-after", "1") or 1)
+                    trace.retry(status, code, wait, err_body)
                     await asyncio.sleep(wait)
                     continue
                 if status in (502, 504) and attempt_5xx < 2:
                     attempt_5xx += 1
+                    trace.retry(status, code, 2 * attempt_5xx, err_body)
                     await asyncio.sleep(2 * attempt_5xx)
                     continue
-                self._log(log_path, prompt, status, time.monotonic() - t0, False, key, code)
+                trace.end(status, error={"code": code, "message": str(e)[:500], "body": err_body})
                 if status == 401:
                     raise KeyExpired(status, code, "Espresso key expired or invalid; get a new one") from e
                 if status == 422:
                     raise UnsupportedRequest(status, code, str(e)) from e
                 raise EspressoError(status, code, str(e)) from e
+            except asyncio.CancelledError:
+                # the pipeline stops other wordings once one passes; record it so the call
+                # does not look like it is still in flight
+                trace.end("cancelled", error={"code": "cancelled",
+                                              "message": "stopped by the pipeline (another wording was accepted first)"})
+                raise
             except (openai.APIConnectionError, openai.APITimeoutError) as e:
                 if attempt_5xx < 2:
                     attempt_5xx += 1
+                    trace.retry("conn", type(e).__name__, 2 * attempt_5xx, str(e)[:300])
                     await asyncio.sleep(2 * attempt_5xx)
                     continue
-                self._log(log_path, prompt, "conn", time.monotonic() - t0, False, key, type(e).__name__)
+                trace.end("conn", error={"code": type(e).__name__, "message": str(e)[:500]})
                 raise EspressoError("conn", type(e).__name__, str(e)) from e
 
-        secs = time.monotonic() - t0
         svg = resp.choices[0].message.content or ""
         photo_png = None
         if photo:
             gi = (resp.model_extra or {}).get("generated_image") or {}
             b64 = (gi.get("image") or {}).get("b64_json")
             photo_png = base64.b64decode(b64) if b64 else None
+        response = _redacted_response(resp, len(svg), photo_png)
         svg_p.write_text(svg)
+        json_p.write_text(json.dumps(response))
         if photo_png:
             png_p.write_bytes(photo_png)
-        self._log(log_path, prompt, 200, secs, False, key)
-        return Drawing(prompt, svg, photo_png, False, secs, key)
+        trace.end(200, source="espresso", svg=svg, photo=photo_png, response=response)
+        return Drawing(prompt, svg, photo_png, False, trace.secs, key, trace.id)
 
-    @staticmethod
-    def _log(path: Path | None, prompt: str, status, secs: float, cached: bool, key: str,
-             code: str | None = None) -> None:
-        if not path:
+
+def _safe_text(response) -> str:
+    try:
+        return response.text[:2000]
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def _redacted_response(resp, svg_len: int, photo: bytes | None) -> dict:
+    """The full chat completion as JSON, with the SVG and the photo replaced by size notes
+    (they are saved as their own files)."""
+    d = resp.model_dump(mode="json")
+    for ch in d.get("choices", []):
+        msg = ch.get("message") or {}
+        if msg.get("content"):
+            msg["content"] = f"<svg: {svg_len} bytes, saved as its own file>"
+    gi = d.get("generated_image")
+    if isinstance(gi, dict):
+        if gi.get("svg"):
+            gi["svg"] = "<svg: same drawing as content>"
+        if isinstance(gi.get("image"), dict) and gi["image"].get("b64_json"):
+            gi["image"]["b64_json"] = f"<png: {len(photo or b'')} bytes, saved as its own file>"
+    return d
+
+
+class CallTrace:
+    """Dev-mode trace of one Espresso call, appended to <run>/calls.jsonl as start / sent /
+    retry / end records sharing one id. Outputs land in <run>/calls/<id>.*. Never logs the key."""
+
+    def __init__(self, run_dir: Path | None, prompt: str, tag: str, body: dict, key: str):
+        self.dir = run_dir
+        self.id = f"{time.strftime('%H%M%S')}-{uuid.uuid4().hex[:6]}"
+        self.t0 = time.monotonic()
+        self.secs = 0.0
+        self._write({"event": "start", "prompt": prompt, "tag": tag, "request": body, "key": key})
+
+    def sent(self) -> None:
+        self._write({"event": "sent", "queued_secs": round(time.monotonic() - self.t0, 2)})
+
+    def retry(self, status, code, wait: float, body: str = "") -> None:
+        self._write({"event": "retry", "status": status, "code": code, "wait_secs": wait, "body": body})
+
+    def end(self, status, *, source: str = "", svg: str | None = None, photo: bytes | None = None,
+            response: dict | None = None, error: dict | None = None) -> None:
+        self.secs = time.monotonic() - self.t0
+        rec: dict = {"event": "end", "status": status, "secs": round(self.secs, 2), "source": source}
+        if self.dir:
+            out = self.dir / "calls"
+            out.mkdir(exist_ok=True)
+            files = {}
+            if svg is not None:
+                (out / f"{self.id}.svg").write_text(svg)
+                files["svg"] = f"calls/{self.id}.svg"
+                rec["svg_bytes"] = len(svg.encode())
+            if photo:
+                (out / f"{self.id}.png").write_bytes(photo)
+                files["photo"] = f"calls/{self.id}.png"
+            if response is not None:
+                (out / f"{self.id}.json").write_text(json.dumps(response, indent=1))
+                files["response"] = f"calls/{self.id}.json"
+                rec["response_id"] = response.get("id")
+                ch = (response.get("choices") or [{}])[0]
+                rec["finish_reason"] = ch.get("finish_reason")
+            rec["files"] = files
+        if error:
+            rec["error"] = error
+        self._write(rec)
+
+    def _write(self, rec: dict) -> None:
+        if not self.dir:
             return
-        rec = {"ts": round(time.time(), 3), "prompt": prompt, "status": status, "secs": round(secs, 2),
-               "cached": cached, "key": key}
-        if code:
-            rec["code"] = code
-        with open(path, "a") as f:  # never logs the API key
+        rec = {"id": self.id, "ts": round(time.time(), 3), **rec}
+        with open(self.dir / "calls.jsonl", "a") as f:
             f.write(json.dumps(rec) + "\n")

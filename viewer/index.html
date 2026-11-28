@@ -75,6 +75,51 @@
   .badge.best_effort { background: rgba(242,184,75,.15); color: var(--warn); }
   .badge.failed { background: rgba(255,93,108,.15); color: var(--bad); }
   .notes { font-size: 12px; color: var(--dim); padding-left: 16px; margin: 6px 0 0; }
+
+  /* dev mode */
+  .devtoggle { margin-left: auto; display: flex; align-items: center; gap: 8px; font-size: 12.5px; color: var(--dim); cursor: pointer; user-select: none; }
+  .devtoggle input { width: auto; accent-color: var(--accent); }
+  body.dev .devtoggle { color: var(--accent); }
+  #dev { position: absolute; top: 0; right: 0; bottom: 0; width: min(680px, 62%); background: rgba(15,17,21,.97);
+    border-left: 1px solid var(--line); overflow: auto; padding: 14px 16px 90px; display: none; z-index: 5; }
+  body.dev #dev { display: block; }
+  #dev h3 { margin: 0 0 4px; font-size: 14px; }
+  #devhead { font-size: 12.5px; color: var(--dim); margin-bottom: 12px; }
+  #devhead .err { color: var(--bad); }
+  .call { border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; margin-bottom: 10px; background: var(--panel); }
+  .call.acc { border-color: var(--ok); }
+  .call.error { border-color: var(--bad); }
+  .call.inflight { border-style: dashed; }
+  .callhead { display: flex; flex-wrap: wrap; gap: 6px 10px; align-items: baseline; font-size: 12.5px; }
+  .callhead b { font-size: 13.5px; }
+  .callhead .n { color: var(--dim); font-variant-numeric: tabular-nums; }
+  .pill { font-size: 11px; padding: 1px 8px; border-radius: 99px; background: var(--line); color: var(--text); }
+  .pill.ok { background: rgba(60,207,145,.15); color: var(--ok); }
+  .pill.bad { background: rgba(255,93,108,.15); color: var(--bad); }
+  .pill.warn { background: rgba(242,184,75,.15); color: var(--warn); }
+  .call pre { margin: 6px 0; padding: 8px; background: var(--bg); border: 1px solid var(--line); border-radius: 6px;
+    font: 11.5px/1.45 ui-monospace, SFMono-Regular, Menlo, monospace; white-space: pre-wrap; word-break: break-word; color: #c9d1dc; max-height: 260px; overflow: auto; }
+  .call details { margin-top: 6px; font-size: 12px; }
+  .call summary { cursor: pointer; color: var(--dim); }
+  .callout { display: grid; grid-template-columns: 180px 1fr; gap: 10px; margin-top: 8px; }
+  .thumbs { display: grid; gap: 6px; }
+  .thumbs a { display: block; background: #fff; border-radius: 6px; overflow: hidden; }
+  .thumbs a.mask { background: #000; }
+  .thumbs img { width: 100%; display: block; }
+  .thumbs span { font-size: 10.5px; color: var(--dim); }
+  .gates { display: flex; flex-wrap: wrap; gap: 4px; }
+  .gate { font-size: 11px; padding: 1px 7px; border-radius: 5px; border: 1px solid var(--line); }
+  .gate.p { color: var(--ok); border-color: rgba(60,207,145,.35); }
+  .gate.f { color: var(--bad); border-color: rgba(255,93,108,.45); }
+  .kv { font-size: 12px; color: var(--dim); margin-top: 6px; }
+  .kv b { color: var(--text); font-weight: 500; }
+  .links { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+  .links a, .links button { font-size: 11.5px; padding: 3px 9px; border-radius: 6px; border: 1px solid var(--line);
+    background: transparent; color: var(--text); text-decoration: none; font-weight: 500; cursor: pointer; }
+  .links a:hover, .links button:hover { border-color: var(--accent); }
+  .run .st { font-size: 10.5px; }
+  .run .st.failed, .run .st.needs_input, .run .st.error { color: var(--bad); }
+  .run .st.running { color: var(--warn); }
 </style>
 <script type="importmap">
 { "imports": {
@@ -85,7 +130,8 @@
 </head>
 <body>
 <div class="app">
-  <header><h1>dot<b>Mesh</b></h1><span>Describe an object. Espresso draws it. It becomes a solid you can print or cut into layers.</span></header>
+  <header><h1>dot<b>Mesh</b></h1><span>Describe an object. Espresso draws it. It becomes a solid you can print or cut into layers.</span>
+    <label class="devtoggle"><input type="checkbox" id="devmode"> Dev mode: F13 calls</label></header>
 
   <aside class="left">
     <h2>Make something</h2>
@@ -106,6 +152,11 @@
     <canvas id="c"></canvas>
     <div class="title" id="title"></div>
     <div class="empty" id="empty">Pick a recent object or generate a new one.</div>
+    <section id="dev">
+      <h3>F13 Espresso calls</h3>
+      <div id="devhead">Pick a run or generate one.</div>
+      <div id="devlist"></div>
+    </section>
     <div class="hud">
       <div class="seg"><button class="ghost on" id="mLayers">Layers</button><button class="ghost" id="mSolid">Solid</button></div>
       <label>Explode <input id="explode" type="range" min="1" max="4" step="0.01" value="1.6"></label>

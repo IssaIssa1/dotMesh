@@ -65,6 +65,7 @@ function layerColor(t) {
 
 // ---------- loading a run ----------
 async function loadRun(id) {
+  setDevRun(id);
   const res = await (await fetch(`/runs/${id}/result.json`)).json();
   if (res.status === "failed") { log(`That run failed: ${res.error}`, "err"); return; }
   const man = await (await fetch(`/runs/${id}/slices/manifest.json`)).json();
@@ -236,6 +237,7 @@ async function generate() {
 }
 
 async function follow(id) {
+  setDevRun(id);
   let seen = 0, loaded = false, waits = 0;
   for (;;) {
     if (loaded && ++waits > 180) return; // the reference picture never came; stop polling
@@ -262,13 +264,148 @@ async function follow(id) {
   }
 }
 
+const hasModel = (r) => r.status === "ok" || r.status === "best_effort";
+
 async function refreshRuns() {
   const runs = await (await fetch("/api/runs")).json();
-  $("runs").innerHTML = runs.filter((r) => r.status === "ok" || r.status === "best_effort").map((r) =>
-    `<div class="run" data-id="${r.id}">${r.thumb ? `<img src="/runs/${r.id}/${r.thumb}" alt="">` : ""}<div>${esc(r.description || r.id)}</div></div>`).join("");
-  document.querySelectorAll(".run").forEach((e) => { e.onclick = () => loadRun(e.dataset.id); });
+  // dev mode also lists failed and running runs, so their F13 calls can be inspected
+  $("runs").innerHTML = runs.filter((r) => state.dev || hasModel(r)).map((r) =>
+    `<div class="run${r.id === state.id || r.id === state.devRun ? " sel" : ""}" data-id="${r.id}" data-model="${hasModel(r) ? 1 : 0}">` +
+    (r.thumb ? `<img src="/runs/${r.id}/${r.thumb}" alt="">` : `<img alt="" src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='4' height='3'/%3E">`) +
+    `<div>${state.dev ? `<span class="st ${r.status}">${esc(r.status || "")}</span> ` : ""}${esc(r.description || r.id)}</div></div>`).join("");
+  document.querySelectorAll(".run").forEach((e) => {
+    e.onclick = () => (e.dataset.model === "1" ? loadRun(e.dataset.id) : setDevRun(e.dataset.id));
+  });
   return runs;
 }
+
+// ---------- dev mode: every F13 call and its output ----------
+state.dev = new URLSearchParams(location.search).has("dev") || localStorage.getItem("dotmesh.dev") === "1";
+state.devRun = null;
+state.devSig = "";
+state.devOpen = new Set();
+
+function setDev(on) {
+  state.dev = on;
+  localStorage.setItem("dotmesh.dev", on ? "1" : "0");
+  document.body.classList.toggle("dev", on);
+  $("devmode").checked = on;
+  refreshRuns();
+  devRefresh(true);
+}
+$("devmode").onchange = (e) => setDev(e.target.checked);
+
+function setDevRun(id) {
+  if (state.devRun === id) return;
+  state.devRun = id;
+  state.devSig = "";
+  state.devOpen.clear();
+  document.querySelectorAll(".run").forEach((e) => e.classList.toggle("sel", e.dataset.id === id));
+  devRefresh(true);
+}
+
+async function devRefresh(force = false) {
+  if (!state.dev || !state.devRun) return;
+  const id = state.devRun;
+  let data;
+  try {
+    data = await (await fetch(`/api/runs/${id}/calls`)).json();
+  } catch { return; }
+  if (id !== state.devRun) return;
+  const sig = JSON.stringify(data);
+  if (!force && sig === state.devSig) return;
+  state.devSig = sig;
+  state.devData = data;
+  renderDev(data);
+}
+setInterval(() => {
+  const d = state.devData;
+  const settled = d && d.run === state.devRun && d.done &&
+    !d.calls.some((c) => c.state === "queued" || c.state === "in flight");
+  if (!settled) devRefresh(); // keep polling while a call (e.g. the reference picture) is still out
+}, 1500);
+
+const fmtS = (s) => (s == null ? "–" : `${(+s).toFixed(1)} s`);
+
+function curlFor(c) {
+  const body = c.request || { model: "espresso", messages: [{ role: "user", content: c.prompt }], labels: false, photo: false };
+  const json = JSON.stringify(body).replace(/'/g, "'\\''");
+  return `curl -sS "$ESPRESSO_BASE_URL/chat/completions" \\\n  -H "Authorization: Bearer $ESPRESSO_API_KEY" \\\n  -H 'Content-Type: application/json' \\\n  -d '${json}' \\\n  | jq -r '.choices[0].message.content' > out.svg`;
+}
+
+function renderDev(data) {
+  const run = data.run;
+  const calls = data.calls || [];
+  const done = calls.filter((c) => c.state === "done").length;
+  const errs = calls.filter((c) => c.state === "error").length;
+  const live = calls.filter((c) => c.state === "queued" || c.state === "in flight").length;
+  const spec = data.spec;
+  $("devhead").innerHTML =
+    `<div><b>${esc(run)}</b></div>` +
+    (spec ? `<div>spec: ${esc(spec.symmetry)} · “${esc(spec.object_phrase)}” · views ${esc((spec.views || []).join(", "))}</div>` : "") +
+    `<div>${calls.length} call${calls.length === 1 ? "" : "s"}: ${done} ok, ${errs} failed, ${live} in progress · run: ${esc(data.status || data.stage || "")}${data.done ? "" : " (live)"}</div>` +
+    (data.error ? `<div class="err">${esc(data.error)}</div>` : "") +
+    (!calls.length ? `<div>No F13 calls in this run${data.message ? `: stopped at “${esc(data.message)}”` : ""}.</div>` : "");
+
+  $("devlist").innerHTML = calls.map((c, n) => {
+    const t0 = data.t0 || c.started || 0;
+    const start = c.started ? c.started - t0 : 0;
+    const ev = c.evaluation;
+    const acc = c.accepted;
+    const cls = ["call", acc ? "acc" : "", c.state === "error" ? "error" : "", c.state === "queued" || c.state === "in flight" ? "inflight" : ""].join(" ");
+    const statusPill = c.state === "done" ? `<span class="pill ok">${c.status}</span>`
+      : c.state === "cancelled" ? `<span class="pill" title="${esc(c.error?.message || "")}">cancelled</span>`
+      : c.state === "error" ? `<span class="pill bad">${esc(c.status)}${c.error?.code ? " " + esc(c.error.code) : ""}</span>`
+      : `<span class="pill warn">${esc(c.state)}</span>`;
+    const src = c.source === "local-cache" ? `<span class="pill">local cache</span>`
+      : c.source === "espresso" && c.secs != null && c.secs < 3 ? `<span class="pill warn" title="Fresh drawings take 10 s or more">${fmtS(c.secs)}: probably Espresso's own cache</span>`
+      : "";
+    const timing = `+${start.toFixed(1)} s · ${["done", "error", "cancelled"].includes(c.state) ? fmtS(c.secs) : "running…"}` +
+      (c.queued_secs ? ` (queued ${fmtS(c.queued_secs)})` : "");
+    const head = `<div class="callhead"><span class="n">#${n + 1}</span><b>${esc(c.tag || "call")}</b>${statusPill}<span>${timing}</span>${src}` +
+      (acc ? `<span class="pill ok">used for the ${esc(acc.view)} view${acc.best_effort ? " (best effort)" : ""}</span>` : "") +
+      (ev && !acc ? `<span class="pill ${ev.passed ? "warn" : "bad"}">${ev.passed ? "passed, not used" : "rejected"}</span>` : "") +
+      `</div>`;
+    const prompt = `<pre>${esc(c.prompt || "")}</pre>`;
+    const f = c.files || {};
+    const thumbs = [
+      f.svg ? `<a href="/runs/${run}/${f.svg}" target="_blank"><img src="/runs/${run}/${f.svg}" alt="output"></a><span>output SVG${c.svg_bytes ? ` · ${(c.svg_bytes / 1024).toFixed(1)} KB` : ""}</span>` : "",
+      f.photo ? `<a href="/runs/${run}/${f.photo}" target="_blank"><img src="/runs/${run}/${f.photo}" alt="photo"></a><span>photo</span>` : "",
+      ev?.mask ? `<a class="mask" href="/runs/${run}/${ev.mask}" target="_blank"><img src="/runs/${run}/${ev.mask}" alt="mask"></a><span>silhouette mask</span>` : "",
+    ].join("");
+    const gates = ev?.gates ? `<div class="gates">${Object.entries(ev.gates).map(([k, g]) => {
+      const detail = Object.entries(g).filter(([kk]) => kk !== "pass").map(([kk, v]) => `${kk}=${typeof v === "object" ? JSON.stringify(v) : v}`).join(", ");
+      return `<span class="gate ${g.pass ? "p" : "f"}" title="${esc(detail)}">${esc(k)}</span>`;
+    }).join("")}</div>` : "";
+    const verdict = ev?.verdict ? `<div class="kv">Gemini check: <b>${ev.verdict.passed ? "pass" : "reject"}</b> · shows ${esc(ev.verdict.view_shown || "?")} · ${esc(ev.verdict.reason || "")}</div>` : "";
+    const parts = ev?.parts?.length || ev?.dropped?.length ? `<div class="kv">parts kept: <b>${esc((ev.parts || []).join(", ") || "–")}</b> · dropped: <b>${esc((ev.dropped || []).join(", ") || "–")}</b></div>` : "";
+    const meta = c.response_id ? `<div class="kv">response <b>${esc(c.response_id)}</b> · finish ${esc(c.finish_reason || "?")} · cache key ${esc(c.key || "")}</div>` : "";
+    const retries = c.retries?.length ? `<div class="kv">retries: ${c.retries.map((r) => `${esc(r.status)} ${esc(r.code || "")}, waited ${r.wait_secs} s`).join(" · ")}</div>` : "";
+    const error = c.error ? `<pre>${esc(JSON.stringify(c.error, null, 1))}</pre>` : "";
+    const links = `<div class="links">` +
+      (f.svg ? `<a href="/runs/${run}/${f.svg}" target="_blank">raw SVG</a>` : "") +
+      (f.response ? `<a href="/runs/${run}/${f.response}" target="_blank">response JSON</a>` : "") +
+      `<button data-copy="prompt" data-i="${n}">copy prompt</button><button data-copy="curl" data-i="${n}">copy curl</button></div>`;
+    const req = c.request ? `<details data-id="${c.id}"${state.devOpen.has(c.id) ? " open" : ""}><summary>request body</summary><pre>${esc(JSON.stringify(c.request, null, 1))}</pre></details>` : "";
+    const unchecked = !ev && c.state === "done" && c.tag && !c.tag.startsWith("reference")
+      ? `<div class="kv">Not checked: another wording for this view was accepted first.</div>`
+      : c.tag?.startsWith("reference") ? `<div class="kv">Shown in the viewer only; never used for the shape.</div>` : "";
+    const out = thumbs || gates ? `<div class="callout"><div class="thumbs">${thumbs}</div><div>${gates}${verdict}${unchecked}${parts}${meta}${retries}</div></div>` : `${unchecked}${meta}${retries}`;
+    return `<article class="${cls}">${head}${prompt}${out}${error}${req}${links}</article>`;
+  }).join("");
+}
+
+$("devlist").addEventListener("click", async (e) => {
+  const b = e.target.closest("button[data-copy]");
+  if (!b) return;
+  const c = state.devData.calls[+b.dataset.i];
+  await navigator.clipboard.writeText(b.dataset.copy === "curl" ? curlFor(c) : c.prompt || "");
+  const t = b.textContent; b.textContent = "copied"; setTimeout(() => { b.textContent = t; }, 900);
+});
+$("devlist").addEventListener("toggle", (e) => {
+  const d = e.target.closest("details[data-id]");
+  if (d) (d.open ? state.devOpen.add(d.dataset.id) : state.devOpen.delete(d.dataset.id));
+}, true);
 
 function esc(s) { return String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c])); }
 
@@ -294,6 +431,8 @@ function tick(now) {
 }
 requestAnimationFrame(tick);
 
+document.body.classList.toggle("dev", state.dev);
+$("devmode").checked = state.dev;
 refreshRuns().then((runs) => {
   const first = runs.find((r) => r.status === "ok" || r.status === "best_effort");
   if (first) loadRun(first.id);

@@ -42,6 +42,7 @@ class Candidate:
     gates: dict
     sil: silhouette.Silhouette | None = None
     verdict: dict | None = None
+    call_id: str = ""
 
     @property
     def score(self) -> int:
@@ -96,7 +97,8 @@ async def _try_view(run: Run, esp: EspressoClient, llm, spec: ShapeSpec, view: s
         nonlocal nxt
         while nxt < len(words) and len(pending) < window:
             run.status("draw", f"{view} view: drawing wording {nxt + 1} of {len(words)}", view=view)
-            pending[asyncio.create_task(esp.draw(words[nxt], log_path=run.dir / "calls.jsonl"))] = nxt
+            pending[asyncio.create_task(
+                esp.draw(words[nxt], run_dir=run.dir, tag=f"{view} · wording {nxt + 1}"))] = nxt
             nxt += 1
 
     launch()
@@ -110,9 +112,10 @@ async def _try_view(run: Run, esp: EspressoClient, llm, spec: ShapeSpec, view: s
                 except UnsupportedRequest:
                     run.status("draw", f"{view} view: Espresso could not draw wording {i + 1}")
                     continue
-                cand = await _evaluate(run, llm, spec, view, i, words[i], d.svg)
+                cand = await _evaluate(run, llm, spec, view, i, words[i], d.svg, d.call_id)
                 tried.append(cand)
                 if cand.passed:
+                    _record(run, {"event": "accepted", "call_id": cand.call_id, "view": view})
                     return cand, tried
             launch()
     finally:
@@ -121,7 +124,25 @@ async def _try_view(run: Run, esp: EspressoClient, llm, spec: ShapeSpec, view: s
     return None, tried
 
 
-async def _evaluate(run: Run, llm, spec: ShapeSpec, view: str, i: int, prompt: str, svg: str) -> Candidate:
+def _record(run: Run, rec: dict) -> None:
+    """Dev-mode trace of what the pipeline did with each Espresso output, keyed by call id."""
+    with open(run.dir / "candidates.jsonl", "a") as f:
+        f.write(json.dumps({"ts": round(time.time(), 3), **rec}, default=str) + "\n")
+
+
+async def _evaluate(run: Run, llm, spec: ShapeSpec, view: str, i: int, prompt: str, svg: str,
+                    call_id: str = "") -> Candidate:
+    cand = await _evaluate_inner(run, llm, spec, view, i, prompt, svg)
+    cand.call_id = call_id
+    _record(run, {"event": "evaluated", "call_id": call_id, "view": view, "wording": i + 1,
+                  "gates": cand.gates, "verdict": cand.verdict, "passed": cand.passed,
+                  "mask": f"masks/{view}_{i}.png" if (run.dir / "masks" / f"{view}_{i}.png").exists() else None,
+                  "render": cand.png_file, "parts": cand.sil.parts if cand.sil else [],
+                  "dropped": cand.sil.dropped if cand.sil else []})
+    return cand
+
+
+async def _evaluate_inner(run: Run, llm, spec: ShapeSpec, view: str, i: int, prompt: str, svg: str) -> Candidate:
     """Cheap deterministic gates first; the LLM visual check only if those pass."""
     stem = f"{view}_{i}"
     (run.dir / "views" / f"{stem}.svg").write_text(svg)
@@ -199,7 +220,7 @@ async def run(description: str, *, spec: ShapeSpec | None = None, height_mm: flo
         # 3-5. draw + gates, all views in parallel; an isometric picture for the viewer alongside
         async def reference():
             try:
-                d = await esp.draw(esp_prompts.reference_prompt(spec), log_path=rd / "calls.jsonl")
+                d = await esp.draw(esp_prompts.reference_prompt(spec), run_dir=rd, tag="reference picture")
                 (rd / "views" / "reference.svg").write_text(d.svg)
                 return "views/reference.svg"
             except EspressoError:
@@ -220,6 +241,7 @@ async def run(description: str, *, spec: ShapeSpec | None = None, height_mm: flo
                 if not usable:
                     raise RuntimeError(f"no usable drawing for the {view} view")
                 cand = max(usable, key=lambda c: c.score)
+                _record(r, {"event": "accepted", "call_id": cand.call_id, "view": view, "best_effort": True})
                 best_effort.append(f"{view} view: no candidate passed every gate; used wording {cand.index + 1}")
             accepted[view] = cand
 

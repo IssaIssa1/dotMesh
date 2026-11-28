@@ -80,6 +80,92 @@ async def run_status(run_id: str):
     return JSONResponse(json.loads(st.read_text()) if st.exists() else {"stage": "queued", "events": []})
 
 
+def _jsonl(path: Path) -> list[dict]:
+    if not path.exists():
+        return []
+    out = []
+    for line in path.read_text().splitlines():
+        try:
+            out.append(json.loads(line))
+        except ValueError:
+            pass  # a line being written right now
+    return out
+
+
+@app.get("/api/runs/{run_id}/calls")
+async def run_calls(run_id: str):
+    """Dev mode: every F13 call of a run (request, retries, response, output files) joined with
+    what the pipeline did with the output (gates, Gemini verdict, mask, accepted)."""
+    d = _run_dir(run_id)
+    calls: dict[str, dict] = {}
+    for n, rec in enumerate(_jsonl(d / "calls.jsonl")):
+        if "event" not in rec:  # runs from before dev mode: one line per finished call
+            cid = f"legacy-{n}"
+            calls[cid] = {"id": cid, "legacy": True, "prompt": rec.get("prompt"), "status": rec.get("status"),
+                          "secs": rec.get("secs"), "key": rec.get("key"), "state": "done" if rec.get("status") == 200 else "error",
+                          "source": "local-cache" if rec.get("cached") else "espresso",
+                          "started": rec["ts"] - (rec.get("secs") or 0), "ended": rec["ts"], "files": {}, "retries": [],
+                          "error": {"code": rec.get("code")} if rec.get("code") else None}
+            continue
+        c = calls.setdefault(rec["id"], {"id": rec["id"], "retries": [], "state": "queued", "files": {}})
+        ev = rec["event"]
+        if ev == "start":
+            c.update(prompt=rec.get("prompt"), tag=rec.get("tag"), request=rec.get("request"),
+                     key=rec.get("key"), started=rec["ts"])
+        elif ev == "sent":
+            c.update(state="in flight", sent=rec["ts"], queued_secs=rec.get("queued_secs"))
+        elif ev == "retry":
+            c["retries"].append({k: rec.get(k) for k in ("ts", "status", "code", "wait_secs", "body")})
+        elif ev == "end":
+            c.update({k: rec.get(k) for k in ("status", "secs", "source", "files", "svg_bytes",
+                                              "response_id", "finish_reason", "error")})
+            st = rec.get("status")
+            c.update(ended=rec["ts"], state="done" if st == 200 else "cancelled" if st == "cancelled" else "error")
+
+    evals, accepted = {}, {}
+    for rec in _jsonl(d / "candidates.jsonl"):
+        if rec.get("event") == "evaluated":
+            evals[rec.get("call_id")] = rec
+        elif rec.get("event") == "accepted":
+            accepted[rec.get("call_id")] = rec
+    for c in calls.values():
+        c["evaluation"] = evals.get(c["id"])
+        c["accepted"] = accepted.get(c["id"])
+
+    result = json.loads((d / "result.json").read_text()) if (d / "result.json").exists() else {}
+    legacy = [c for c in calls.values() if c.get("legacy")]
+    if legacy:  # link old calls to their saved drawings by prompt
+        by_prompt = {}
+        for view, cands in (result.get("candidates") or {}).items():
+            for cand in cands:
+                by_prompt[cand["prompt"]] = (view, cand)
+        for c in legacy:
+            if c["prompt"] in by_prompt:
+                view, cand = by_prompt[c["prompt"]]
+                stem = Path(cand["svg"]).stem
+                c["tag"] = f"{view} · wording {cand['index'] + 1}"
+                c["files"] = {"svg": cand["svg"]}
+                c["evaluation"] = {"gates": cand["gates"], "render": cand.get("png"),
+                                   "passed": all(g.get("pass") for g in cand["gates"].values()),
+                                   "mask": f"masks/{stem}.png" if (d / "masks" / f"{stem}.png").exists() else None}
+                c["accepted"] = {"view": view} if cand.get("accepted") else None
+            elif "isometric" in (c["prompt"] or "") and result.get("reference"):
+                c["tag"] = "reference picture"
+                c["files"] = {"svg": result["reference"]}
+
+    status = json.loads((d / "status.json").read_text()) if (d / "status.json").exists() else {}
+    spec = json.loads((d / "spec.json").read_text()) if (d / "spec.json").exists() else None
+    ordered = sorted(calls.values(), key=lambda c: c.get("started") or 0)
+    return {
+        "run": run_id,
+        "stage": status.get("stage"), "message": status.get("message"), "done": bool(status.get("done")),
+        "error": result.get("error"), "status": result.get("status"),
+        "t0": min((c.get("started") or 0 for c in ordered), default=None),
+        "spec": spec,
+        "calls": ordered,
+    }
+
+
 @app.get("/api/runs/{run_id}/slices.zip")
 async def slices_zip(run_id: str):
     d = _run_dir(run_id)
