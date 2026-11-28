@@ -26,6 +26,9 @@ from .vision import silhouette
 SUPPORTED = {"axisymmetric", "prismatic", "mirror"}
 RIM_PART = re.compile(r"\b(opening|interior|inside|rim|mouth)\b", re.I)
 
+# Runs paused for the user to pick the drawing of each view: run id -> (future, {view: allowed indices}).
+_pending_choices: dict[str, tuple[asyncio.Future, dict[str, set[int]]]] = {}
+
 
 class NeedsInput(Exception):
     def __init__(self, question: str):
@@ -88,14 +91,18 @@ def _aspect_gate(spec: ShapeSpec, view: str, sil: silhouette.Silhouette) -> dict
 
 
 async def _try_view(run: Run, esp: EspressoClient, llm, spec: ShapeSpec, view: str,
-                    window: int = 2, image: ReferenceImage | None = None) -> tuple[Candidate | None, list[Candidate]]:
+                    window: int = 2, image: ReferenceImage | None = None,
+                    collect_all: bool = False) -> tuple[Candidate | None, list[Candidate]]:
     """Draw candidates `window` at a time and accept the first that passes every gate.
     Drawings take 10 s to minutes, so waiting on one at a time is the slow path.
+    With `collect_all` every source is drawn, so the user has more than one to pick from;
+    the first that passes is still the default.
 
     The user's reference image goes first, but only for the view it shows straight on:
     Espresso draws a picture from its own viewpoint whatever the words ask. The wordings
     stay behind it, so a photo drawing that fails a gate falls back to words."""
     tried: list[Candidate] = []
+    first: Candidate | None = None
     words = esp_prompts.wordings(spec, view)
     # (prompt, image, label for messages, tag for the call log)
     sources: list[tuple[str, ReferenceImage | None, str, str]] = [
@@ -130,14 +137,46 @@ async def _try_view(run: Run, esp: EspressoClient, llm, spec: ShapeSpec, view: s
                 cand = await _evaluate(run, llm, spec, view, i, prompt, d.svg, d.call_id,
                                        label=label, from_image=img is not None)
                 tried.append(cand)
-                if cand.passed:
-                    _record(run, {"event": "accepted", "call_id": cand.call_id, "view": view})
-                    return cand, tried
+                if cand.passed and first is None:
+                    first = cand
+                    if not collect_all:
+                        return cand, tried
             launch()
     finally:
         for task in pending:
             task.cancel()
-    return None, tried
+    return first, tried
+
+
+def _offer(run: Run, c: Candidate) -> dict:
+    """What the viewer needs to show one drawing as a choice."""
+    return {"index": c.index, "label": c.label, "from_image": c.from_image,
+            "png": c.png_file if (run.dir / c.png_file).exists() else None,
+            "passed": c.passed, "failed": [k for k, g in c.gates.items() if not g.get("pass")]}
+
+
+def submit_choice(run_id: str, picks: dict[str, int]) -> None:
+    """The web app's answer for a run waiting at the choose stage: one drawing index per view.
+    Raises KeyError when the run is not waiting, ValueError when a pick is not on offer."""
+    if run_id not in _pending_choices or _pending_choices[run_id][0].done():
+        raise KeyError(run_id)
+    fut, allowed = _pending_choices[run_id]
+    missing = set(allowed) - set(picks)
+    if missing:
+        raise ValueError(f"pick a drawing for: {', '.join(sorted(missing))}")
+    for view, idx in picks.items():
+        if view not in allowed or idx not in allowed[view]:
+            raise ValueError(f"{view} view: drawing {idx} is not one of the choices")
+    fut.set_result({v: int(picks[v]) for v in allowed})
+
+
+async def _await_choice(run_id: str, allowed: dict[str, set[int]]) -> dict[str, int]:
+    fut = asyncio.get_running_loop().create_future()
+    _pending_choices[run_id] = (fut, allowed)
+    try:
+        return await fut
+    finally:
+        _pending_choices.pop(run_id, None)
 
 
 def _record(run: Run, rec: dict) -> None:
@@ -203,10 +242,12 @@ async def _evaluate_inner(run: Run, llm, spec: ShapeSpec, view: str, i: int, pro
 async def run(description: str, *, spec: ShapeSpec | None = None, height_mm: float | None = None,
               layer_mm: float | None = None, run_dir: Path | None = None,
               emit: Callable[[str, str], None] | None = None,
-              image: ReferenceImage | None = None) -> dict:
+              image: ReferenceImage | None = None, choose: bool = False) -> dict:
     """`image` is a reference photo of the user's own object: the planner sees it, the view
     it shows straight on is drawn from it, and the viewer gets a labelled drawing of it.
-    The description may then be empty."""
+    The description may then be empty.
+    `choose` pauses the run after the drawings (stage "choose") until the user picks one
+    drawing per view through submit_choice(); otherwise the first drawing that passes is used."""
     settings = get_settings()
     rd = run_dir or new_run_dir(settings, description or "from photo")
     for sub in ("views", "masks"):
@@ -269,24 +310,46 @@ async def run(description: str, *, spec: ShapeSpec | None = None, height_mm: flo
             except EspressoError:
                 return None
 
-        outcomes = await asyncio.gather(*(_try_view(r, esp, llm, spec, v, image=image) for v in spec.views))
+        outcomes = await asyncio.gather(*(_try_view(r, esp, llm, spec, v, image=image, collect_all=choose)
+                                          for v in spec.views))
         # started only now so it never takes a request slot from a view; never blocks the solid
         ref_task = asyncio.create_task(reference())
-        accepted: dict[str, Candidate] = {}
+
+        # the drawings that can be built from (a mask big enough to trace), and the default for each view
+        usable: dict[str, list[Candidate]] = {}
+        auto: dict[str, Candidate] = {}
+        for view, (cand, tried) in zip(spec.views, outcomes):
+            usable[view] = [c for c in tried if c.sil is not None and c.sil.mask.size > 4]
+            if not usable[view]:
+                raise RuntimeError(f"no usable drawing for the {view} view")
+            auto[view] = cand or max(usable[view], key=lambda c: c.score)
+
+        # 5b. the user picks, view by view, which drawing the solid is built from
+        if choose:
+            r.status("choose", "pick the drawing each view is built from", done=False,
+                     offers={v: [_offer(r, c) for c in usable[v]] for v in spec.views},
+                     auto={v: auto[v].index for v in spec.views})
+            picks = await _await_choice(rd.name, {v: {c.index for c in usable[v]} for v in spec.views})
+            accepted = {v: next(c for c in usable[v] if c.index == picks[v]) for v in spec.views}
+        else:
+            accepted = dict(auto)
+        by_user = choose
+
         best_effort = []
         result["candidates"] = {}
-        for view, (cand, tried) in zip(spec.views, outcomes):
+        for view, (_, tried) in zip(spec.views, outcomes):
+            cand = accepted[view]
             result["candidates"][view] = [
                 {"index": c.index, "label": c.label, "from_image": c.from_image, "prompt": c.prompt,
                  "svg": c.svg_file, "png": c.png_file, "gates": c.gates, "accepted": c is cand} for c in tried]
-            if cand is None:
-                usable = [c for c in tried if c.sil is not None and c.sil.mask.size > 4]
-                if not usable:
-                    raise RuntimeError(f"no usable drawing for the {view} view")
-                cand = max(usable, key=lambda c: c.score)
-                _record(r, {"event": "accepted", "call_id": cand.call_id, "view": view, "best_effort": True})
-                best_effort.append(f"{view} view: no candidate passed every gate; used {cand.label}")
-            accepted[view] = cand
+            _record(r, {"event": "accepted", "call_id": cand.call_id, "view": view,
+                        "chosen_by": "user" if by_user else "auto"})
+            if not cand.passed:
+                failed = ", ".join(k for k, g in cand.gates.items() if not g.get("pass"))
+                if by_user:
+                    best_effort.append(f"{view} view: you built from {cand.label}, which fails {failed}")
+                else:
+                    best_effort.append(f"{view} view: no candidate passed every gate; used {cand.label}")
 
         # 6. volume
         r.status("volume", "building the solid")

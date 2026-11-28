@@ -17,7 +17,7 @@ from pydantic import BaseModel, Field, model_validator
 
 from .config import ROOT, get_settings
 from .espresso import reference_image
-from .pipeline import NeedsInput, new_run_dir, run
+from .pipeline import NeedsInput, new_run_dir, run, submit_choice
 
 settings = get_settings()
 settings.runs_dir.mkdir(parents=True, exist_ok=True)
@@ -61,7 +61,7 @@ async def generate(req: GenerateRequest):
     async def job():
         try:
             await run(req.description, height_mm=req.height_mm, layer_mm=req.layer_mm, run_dir=rd,
-                      image=image)
+                      image=image, choose=True)
         except NeedsInput:
             pass  # status.json already holds the question
         except Exception:  # noqa: BLE001 - status.json already holds the error
@@ -69,6 +69,22 @@ async def generate(req: GenerateRequest):
 
     _tasks[rd.name] = asyncio.create_task(job())
     return {"id": rd.name}
+
+
+class ChoiceRequest(BaseModel):
+    views: dict[str, int]  # view name -> the index of the drawing to build that view from
+
+
+@app.post("/api/runs/{run_id}/choose")
+async def choose_drawings(run_id: str, req: ChoiceRequest):
+    _run_dir(run_id)
+    try:
+        submit_choice(run_id, req.views)
+    except KeyError:
+        raise HTTPException(409, "this run is not waiting for a choice") from None
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from e
+    return {"ok": True}
 
 
 @app.get("/api/runs")

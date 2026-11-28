@@ -289,9 +289,36 @@ async function generate() {
   }
 }
 
+// The run pauses at "choose": one drawing per view is offered, and the user picks which one
+// the solid is built from. The default (the first drawing that passes every check) is outlined.
+function renderChoices(id, offers, auto) {
+  const picks = { ...auto };
+  $("pics").innerHTML = `<p class="pick-intro">Click the drawing each view should be built from.</p>` +
+    Object.entries(offers).map(([v, opts]) => `<div class="pick-view"><h3>${esc(v)} view</h3>` +
+      opts.map((o) => `<figure class="pick ${o.index === auto[v] ? "on" : ""}" data-view="${esc(v)}" data-index="${o.index}">` +
+        (o.png ? `<img src="/runs/${id}/${o.png}" alt="${esc(v)} drawing">` : `<div class="nopic">no picture</div>`) +
+        `<figcaption>${o.from_image ? "traced from your photo" : esc(o.label)} · ${o.passed ? "passes every check" : `fails ${esc(o.failed.join(", "))}`}</figcaption></figure>`).join("") +
+      `</div>`).join("") +
+    `<button id="buildPick">Build the solid from these</button>`;
+  $("pics").querySelectorAll("figure.pick").forEach((f) => f.onclick = () => {
+    picks[f.dataset.view] = +f.dataset.index;
+    $("pics").querySelectorAll(`figure.pick[data-view="${f.dataset.view}"]`).forEach((x) => x.classList.toggle("on", x === f));
+  });
+  $("buildPick").onclick = async (e) => {
+    e.target.disabled = true;
+    e.target.textContent = "Building…";
+    const r = await fetch(`/api/runs/${id}/choose`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ views: picks }) });
+    if (!r.ok) {
+      log(await r.text(), "err");
+      e.target.disabled = false;
+      e.target.textContent = "Build the solid from these";
+    }
+  };
+}
+
 async function follow(id) {
   setDevRun(id);
-  let seen = 0, loaded = false, waits = 0;
+  let seen = 0, loaded = false, waits = 0, shownChoice = null;
   for (;;) {
     if (loaded && ++waits > 180) return; // the reference picture never came; stop polling
     await new Promise((r) => setTimeout(r, 900));
@@ -303,6 +330,11 @@ async function follow(id) {
     }
     if (s.stage === "needs_input") { log("Add that detail to the description and generate again.", "q"); return; }
     if (s.stage === "error") return;
+    const last = ev[ev.length - 1];
+    if (s.stage === "choose" && last?.offers && last.ts !== shownChoice) {
+      shownChoice = last.ts;
+      renderChoices(id, last.offers, last.auto);
+    }
     if (s.done && !loaded) {
       loaded = true;
       await refreshRuns();
