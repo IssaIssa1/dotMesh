@@ -105,25 +105,48 @@ def symmetrise(mask: np.ndarray, image_axis: int) -> tuple[np.ndarray, float]:
     return (sym if image_axis == 1 else sym.T), iou
 
 
-def body_without_appendage(mask: np.ndarray) -> tuple[np.ndarray, float]:
+def body_without_appendage(mask: np.ndarray, two_sided: bool = False) -> tuple[np.ndarray, float]:
     """The view with the appendage cut off, and the body's axis column (px): the view
     intersected with its reflection about the body's own mirror line. The appendage has no
     mirror partner, so it drops out. The line is searched wide (±30 %), since the appendage
-    shifts the bounding box."""
-    _, n = _mirror_line(mask, span=0.3)
+    shifts the bounding box.
+
+    two_sided: appendages stick out both ways (a watering can's spout and handle). Each then
+    overlaps the other's reflection, and the overlap survives the intersection: pieces away
+    from the body (spout over the mirrored handle loop) and, where both are attached at the
+    same height, a thin bar on each side, and the two pull the mirror line off the body's
+    axis (the can's depth came out 3.5 % short). So the line is found on the body's thick
+    core (the view eroded by 15 % of its height, which takes off spout, handle and bars),
+    only what touches that line is kept, and the width is bounded by the core."""
+    core, r = None, 0.0
+    if two_sided:
+        r = max(1.0, 0.15 * mask.shape[0])
+        core = ndimage.distance_transform_edt(np.pad(mask, 1))[1:-1, 1:-1] > r
+        core = core if core.any() else None
+    _, n = _mirror_line(mask if core is None else core, span=0.3)
     big = _padded_about(mask, n)
     body = big & big[:, ::-1]
+    if two_sided and body.any():
+        lo = min(0, n - (mask.shape[1] - 1))
+        axis = int(round(2 - lo + n / 2))  # the mirror line in big's columns (_padded_about, p = 2)
+        lab, _ = ndimage.label(body)
+        touching = np.unique(lab[:, max(0, axis - 1):axis + 2])
+        body = np.isin(lab, touching[touching > 0])
+        if core is not None:
+            cols = np.flatnonzero(core.any(axis=0)) + (2 - lo)  # the core's columns in big
+            body[:, :max(0, int(cols[0] - r))] = False
+            body[:, int(cols[-1] + r) + 1:] = False
     return (_crop(body) if body.any() else mask), n / 2
 
 
-def body_span(mask: np.ndarray, memo: dict | None = None) -> tuple[float, int]:
+def body_span(mask: np.ndarray, memo: dict | None = None, two_sided: bool = False) -> tuple[float, int]:
     """Axis column (px) and width (px) of the body, the part symmetric about its own line.
     `memo` keeps results for masks that stay alive during one build (the search is the most
     expensive step there, and the same masks are asked for again on every carve)."""
-    key = (mask.__array_interface__["data"][0], mask.shape, mask.strides)
+    key = (mask.__array_interface__["data"][0], mask.shape, mask.strides, two_sided)
     if memo is not None and key in memo:
         return memo[key]
-    body, axis = body_without_appendage(mask)
+    body, axis = body_without_appendage(mask, two_sided)
     out = (axis, body.shape[1])
     if memo is not None:
         memo[key] = out
@@ -342,9 +365,10 @@ def prepare(masks: dict[str, np.ndarray], spec: ShapeSpec, rim_views: set[str] =
     derived = "side" not in out
     if derived:
         W = H * out["front"].shape[1] / out["front"].shape[0]
-        out["side"] = np.ascontiguousarray(body_without_appendage(out["front"])[0])
+        two = bool(spec.second_appendage)
+        out["side"] = np.ascontiguousarray(body_without_appendage(out["front"], two)[0])
         # the top view's body is scaled isotropically onto the front view's (registered_top)
-        D = out["top"].shape[0] * _top_scale(out["front"], out["top"], W)
+        D = out["top"].shape[0] * _top_scale(out["front"], out["top"], W, two_sided=two)
         notes.append("side view derived from the front view's body (an appendage cannot be drawn "
                      "end-on); depth from the top view")
         notes.append("top view placed on the front view by the body; the appendage's length "
@@ -360,9 +384,10 @@ def prepare(masks: dict[str, np.ndarray], spec: ShapeSpec, rim_views: set[str] =
 
 # ---------------------------------------------------------------------------- solids
 
-def _top_scale(front: np.ndarray, top: np.ndarray, W: float, memo: dict | None = None) -> float:
+def _top_scale(front: np.ndarray, top: np.ndarray, W: float, memo: dict | None = None,
+               two_sided: bool = False) -> float:
     """mm per top-view pixel that makes the top view's body as wide as the front view's."""
-    return (body_span(front, memo)[1] * W / front.shape[1]) / body_span(top, memo)[1]
+    return (body_span(front, memo, two_sided)[1] * W / front.shape[1]) / body_span(top, memo, two_sided)[1]
 
 
 def _clean(cs: CrossSection) -> CrossSection:
@@ -383,7 +408,7 @@ def _densify(c: np.ndarray, step: float) -> np.ndarray:
 
 
 def registered_top(front: np.ndarray, top: np.ndarray, W: float, D: float,
-                   memo: dict | None = None) -> CrossSection:
+                   memo: dict | None = None, two_sided: bool = False) -> CrossSection:
     """The top view placed on the front view piecewise along X. The body is scaled
     isotropically so it is as wide as the front view's body and sits on it; beyond each body
     edge, the appendage is stretched to the front view's extent on that side, because the
@@ -391,9 +416,9 @@ def registered_top(front: np.ndarray, top: np.ndarray, W: float, D: float,
     Stretching both views to one overall width instead misplaces the body whenever the two
     drawings give the appendage different lengths: the hull then cuts a flat face into the
     body, or, scaled on the body alone, cuts through the handle loop."""
-    s = _top_scale(front, top, W, memo)
+    s = _top_scale(front, top, W, memo, two_sided)
     tw = top.shape[1] * s
-    (fa, fbw), (ta, _) = body_span(front, memo), body_span(top, memo)
+    (fa, fbw), (ta, _) = body_span(front, memo, two_sided), body_span(top, memo, two_sided)
     fx = (fa + 0.5) * W / front.shape[1] - W / 2    # body axis, front frame (mm)
     tx = (ta + 0.5) * s - tw / 2                    # body axis, centred top frame (mm)
     half = fbw * W / front.shape[1] / 2
@@ -596,7 +621,7 @@ def build(masks: dict[str, np.ndarray], spec: ShapeSpec, rim_views: set[str] = f
     def carve(ms, nudge):
         secs = {v: section(ms[v], v, W, D, H) for v in VIEWS}
         if prep.side_derived:
-            secs["top"] = registered_top(ms["front"], ms["top"], W, D, memo)
+            secs["top"] = registered_top(ms["front"], ms["top"], W, D, memo, two_sided=bool(spec.second_appendage))
         secs["side"] = secs["side"].translate((0, nudge))
         secs["top"] = secs["top"].translate((nudge, nudge))
         return secs, intersect(secs, W, D, H)

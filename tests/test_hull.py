@@ -442,9 +442,9 @@ def test_hull_without_a_front_view(symmetry):
 
 
 def test_pipeline_leaves_out_a_front_that_shows_the_side(tmp_path, monkeypatch):
-    """Espresso draws the side profile for every front wording. Those fail the aspect gate,
-    so the visual check never saw them; it is asked now, says "side", and the front is
-    left out instead of setting W to the length."""
+    """Espresso draws the side profile for every front wording. They are within 2.5x of the
+    planned proportions, so the visual check sees each one, says "side", and the front is
+    stood in for instead of setting W to the length."""
     import asyncio
 
     profile = espresso_svg(("body", "M262 500 A250 150 0 0 1 762 500 Z"))  # 500 x 150 px
@@ -470,9 +470,10 @@ def test_pipeline_leaves_out_a_front_that_shows_the_side(tmp_path, monkeypatch):
 
     assert res["status"] == "best_effort"
     assert set(res["views"]) == {"side", "top"}
-    assert asked.count("front") == 3  # each front wording checked once, after the fact
+    assert asked.count("front") == 2  # each of the two front wordings checked once
     assert all(c["gates"]["G5_visual"]["view_shown"] == "side" for c in res["candidates"]["front"])
-    assert any(n.startswith("front view: no drawing shows it (the drawings show: side)") for n in res["best_effort"])
+    assert any(n.startswith("front view: no usable drawing (the drawings show: side, side)") for n in res["best_effort"])
+    assert res["stood_in"] == ["front"]
     assert res["spec"]["bbox_mm"]["W"] == pytest.approx(50, abs=1)
     assert res["spec"]["bbox_mm"]["D"] == pytest.approx(100, abs=1)
     assert res["mesh"]["watertight"] and res["mesh"]["bodies"] == 1
@@ -555,3 +556,45 @@ def test_views_that_disagree_on_the_size_are_caught():
     spec = box_spec(bbox_mm={"W": 60, "D": 110, "H": 25})
     c = hull.check_views(m, spec)
     assert not c["pass"] and c["size_ratio"] == pytest.approx(0.33, abs=0.01) and c["suspect"] == "front"
+
+
+def watering_can_masks():
+    """Body radius 40, height 100 at x = 0; a slanted spout out to x = 110 on +X and a C
+    handle out to x = -80 on -X; in the top view both are thin bars along y = 0."""
+    R, H = 40.0, 100.0
+    X, Z = grid(-80, 110, 0, H)
+    front = (np.abs(X) <= R) | ((X > R) & (np.abs((Z - 20) - (X - R)) <= 7))
+    front |= (X < -R) & (X >= -80) & (Z >= 40) & (Z <= 90) & ~((X > -72) & (Z > 48) & (Z < 82))
+    Xt, Yt = grid(-80, 110, -40, 40)
+    top = (Xt ** 2 + Yt ** 2 <= R * R) | ((Xt > 30) & (np.abs(Yt) <= 5)) | ((Xt < -30) & (Xt >= -80) & (np.abs(Yt) <= 4))
+    return {"front": front, "top": top}
+
+
+def test_two_appendages_on_opposite_sides():
+    """A watering can: spout on +X, handle on -X. Each overlaps the other's reflection, so
+    the plain body-and-reflection left a ghost that made the derived side 160 mm wide
+    instead of 80; only the body's thick core now decides."""
+    spec = ShapeSpec(object_phrase="a watering can", symmetry="mirror", appendage="spout",
+                     second_appendage="handle", bbox_mm={"W": 190, "D": 80, "H": 100}, layer_height_mm=1.0)
+    assert spec.views == ["front", "top"] and spec.mirror_axis == "y"
+    hb = hull.build(watering_can_masks(), spec)
+    m = hb.solid.manifold
+    side_w = hb.masks["side"].shape[1] / hb.masks["side"].shape[0] * 100
+    assert side_w == pytest.approx(80, abs=1)
+    assert hb.W == pytest.approx(190, abs=0.3) and hb.D == pytest.approx(80, rel=0.025)
+    cx = -15  # the body's axis: the solid is centred on its bounding box (-80..110)
+    assert contains(m, cx + 60, 0, 40) and contains(m, cx + 100, 0, 80)   # the spout
+    assert contains(m, cx - 76, 0, 65) and not contains(m, cx - 60, 0, 65)  # the handle and its loop
+    assert m.genus() == 1 and printable(m) and hb.gates["G9_reprojection"]["pass"]
+
+
+def test_second_appendage_wording():
+    from dotmesh.espresso import prompts
+    spec = ShapeSpec(object_phrase="a galvanised watering can", symmetry="mirror", second_appendage="spout",
+                     bbox_mm={"W": 300, "D": 200, "H": 300}, layer_height_mm=2.0)
+    assert spec.appendage == "spout" and spec.second_appendage is None  # a lone second becomes the first
+    spec = ShapeSpec(object_phrase="a galvanised watering can", symmetry="mirror", appendage="spout",
+                     second_appendage="handle", bbox_mm={"W": 300, "D": 200, "H": 300}, layer_height_mm=2.0)
+    front, top = prompts.wordings(spec, "front")[0], prompts.wordings(spec, "top")[0]
+    assert "with the spout sticking out to the right and the handle to the left" in front
+    assert "with the spout pointing to the right and the handle to the left" in top

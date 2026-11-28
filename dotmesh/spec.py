@@ -49,6 +49,9 @@ class ShapeSpec(BaseModel):
     # Part that sticks out to +X (handle, spout, arm). View templates place it per view,
     # so object_phrase never carries view-relative words like "on the right".
     appendage: str | None = None
+    # A second part sticking out the other way, to -X (a watering can's handle, opposite its
+    # spout). Like the first, it cannot be drawn end-on, so the side view is derived.
+    second_appendage: str | None = None
     views: list[View] = []
     bbox_mm: BBox
     size_source: Literal["user", "estimate"] = "estimate"
@@ -62,11 +65,16 @@ class ShapeSpec(BaseModel):
     # picture from the picture's own viewpoint whatever the words ask, so only this view
     # can be drawn from it; the others are drawn from words.
     reference_view: View | None = None
+    # With several photos: the view each one shows straight on, in the order attached (null
+    # for one that shows none). reference_view is the first photo's.
+    photo_views: list[View | None] = []
 
     @model_validator(mode="after")
     def _derive(self) -> "ShapeSpec":
         # Views always follow from symmetry; never trust a free-form list.
         self.views = list(VIEWS_BY_SYMMETRY[self.symmetry])  # type: ignore[assignment]
+        if self.second_appendage and not self.appendage:
+            self.appendage, self.second_appendage = self.second_appendage, None
         if self.symmetry == "mirror":
             # The appendage is placed on +X, which breaks left-right symmetry: the plane
             # must then be Y = 0. Symmetrising across the appendage would erase it.
@@ -78,13 +86,20 @@ class ShapeSpec(BaseModel):
                 self.views = ["front", "top"]  # type: ignore[assignment]
             elif not self.mirror_axis:
                 self.mirror_axis = "x"
-        if self.reference_view and self.reference_view not in self.views:
-            # a round object looks the same from the side as from the front
-            same = {"axisymmetric": "front"}.get(self.symmetry)
-            self.reference_view = same if self.reference_view == "side" else None  # type: ignore[assignment]
+        if not self.photo_views and self.reference_view:
+            self.photo_views = [self.reference_view]
+        self.photo_views = [self.drawn_view(v) for v in self.photo_views]
+        self.reference_view = self.photo_views[0] if self.photo_views else None
         if self.interior.type == "hollow" and not self.interior.wall_mm:
             self.interior.wall_mm = max(1.0, round(min(self.bbox_mm.W, self.bbox_mm.D) * 0.04, 1))
         return self
+
+    def drawn_view(self, view: str | None) -> str | None:
+        """The drawn view a photo of `view` can stand for, or None."""
+        if view in self.views:
+            return view
+        # a round object looks the same from the side as from the front
+        return "front" if view == "side" and self.symmetry == "axisymmetric" else None
 
     def digest(self) -> str:
         return hashlib.sha256(json.dumps(self.model_dump(), sort_keys=True).encode()).hexdigest()[:12]

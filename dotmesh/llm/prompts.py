@@ -31,6 +31,9 @@ RULES
    - Z is up, the object stands on Z = 0. X is width as seen from the front, Y is depth.
    - If the object has one part sticking out sideways (handle, spout, arm), put its name in
      "appendage" (for example "handle"); code places it on +X in every view. Otherwise null.
+   - If a second part sticks out the opposite way (a watering can: spout one side, handle the
+     other; a teapot), name the first in "appendage" and the second in "second_appendage";
+     code places it on -X. Use "mirror" with these. Otherwise second_appendage is null.
 
 4. bbox_mm: a realistic size in millimetres for a typical real example: W (X), D (Y), H (Z).
    If the user gave a size, use it exactly and set size_source to "user", otherwise "estimate".
@@ -54,8 +57,8 @@ RULES
 11. On a revision request you also receive the previous spec and critic notes.
     Change only the fields the notes concern, and say what changed in "revision_note".
 
-12. Reference photo (only when one is attached): it shows the user's own object, and the
-    solid must be a copy of that object.
+12. Reference photos (only when attached): they show the user's own object, and the solid
+    must be a copy of that object. Several photos show the same object from different sides.
     - The object request may be empty: then name the object from the photo. Never ask a
       question about what the photo already shows.
     - object_phrase describes this object as it looks in the photo (shape, proportions,
@@ -63,12 +66,14 @@ RULES
       like it. The same rules as rule 1 apply.
     - bbox_mm: take W:D:H proportions from the photo. The absolute size stays an estimate
       unless the user gave one.
-    - reference_view: the view the photo shows straight on, with little perspective:
-      "front" or "side" for a photo taken level from that side (no top surface visible
-      beyond a thin rim ellipse; for an object with an appendage, the appendage sticks out
-      sideways, left or right), "top" for a photo straight down from above. null for a
-      three-quarter view, a high or low angle, strong perspective, or several objects.
-    Without a photo, reference_view is null.
+    - photo_views: one entry per attached photo, in order: the view that photo shows
+      straight on, with little perspective: "front" or "side" for a photo taken level from
+      that side (no top surface visible beyond a thin rim ellipse; for an object with an
+      appendage, the appendage sticks out sideways, left or right), "top" for a photo
+      straight down from above. null for a three-quarter view, a high or low angle, strong
+      perspective, or several objects. Two photos may not claim the same view: keep the
+      straighter one. reference_view is the first entry.
+    Without photos, reference_view is null and photo_views is [].
 
 OUTPUT: valid JSON only, no markdown, matching:
 {
@@ -76,6 +81,7 @@ OUTPUT: valid JSON only, no markdown, matching:
   "symmetry": "axisymmetric" | "prismatic" | "mirror" | "free",
   "mirror_axis": "x" | "y" | null,
   "appendage": string | null,
+  "second_appendage": string | null,
   "bbox_mm": {"W": number, "D": number, "H": number},
   "size_source": "user" | "estimate",
   "layer_height_mm": number,
@@ -84,11 +90,12 @@ OUTPUT: valid JSON only, no markdown, matching:
   "parts": [{"name": string, "z_from": number, "z_to": number}],
   "notes": string,
   "revision_note": string | null,
-  "reference_view": "front" | "side" | "top" | null
+  "reference_view": "front" | "side" | "top" | null,
+  "photo_views": ["front" | "side" | "top" | null]
 }"""
 
 PLANNER_USER = """Object request: {description}
-Reference photo: {photo}
+Reference photos: {photo}
 User constraints: {constraints}
 Previous spec: {previous}
 Critic notes: {critic}"""
@@ -104,7 +111,7 @@ Pass only if ALL hold:
   ellipse at an opening or rim is acceptable for front and side views.
 - If an appendage is named, it is where requested: front view -> sticking out to the right;
   side view -> pointing at the viewer (so it overlaps the body, not sticking out sideways);
-  top view -> pointing to the right.
+  top view -> pointing to the right. A second appendage, if named, points the other way (left).
 - One object, no scene, no extra objects.
 
 Reply with JSON only:

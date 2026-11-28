@@ -182,7 +182,7 @@ def test_planner_sees_the_photo(monkeypatch):
     llm = GeminiLLM(replace(get_settings(), gemini_api_key="test"))
     seen = []
 
-    async def generate(model, system, contents):
+    async def generate(model, system, contents, **kw):
         seen.append(contents)
         return json.dumps(spec_dict(reference_view="side", size_source="estimate"))
 
@@ -192,9 +192,9 @@ def test_planner_sees_the_photo(monkeypatch):
     assert spec.reference_view == "front"
     part, user = seen[0]
     assert isinstance(part, types.Part) and part.inline_data.data == ref.data
-    assert "Reference photo: attached" in user and "name the object from the photo" in user
+    assert "Reference photos: attached" in user and "name the object from the photo" in user
     asyncio.run(llm.plan("a vase"))
-    assert seen[1][0].startswith("Object request: a vase\nReference photo: none")
+    assert seen[1][0].startswith("Object request: a vase\nReference photos: none")
 
 
 # ---------- a whole run ----------
