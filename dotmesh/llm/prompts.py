@@ -20,12 +20,20 @@ RULES
    - "axisymmetric": round about a vertical axis (vase, bottle, pawn, cup without handle, lamp shade).
    - "prismatic": constant cross-section along the height (gear, cookie cutter, letter,
      flat bracket, coaster, puzzle piece).
+   - "radial": identical legs or feet spaced evenly around a vertical axis, under a round or
+     regular-polygon top (three-legged stool, round bar stool, round table on three or four
+     legs, tripod, plant stand). Also set radial_count (the number of legs) and body_outline:
+     "round", or "polygon" for a top shaped as a rounded regular polygon with a leg under each
+     corner (a rounded-triangle seat on three legs, a square stool on four). A chair with a
+     backrest, or a rectangular table, is "mirror".
    - "mirror": one mirror plane (chair, car, mug with handle, toy robot).
      Also set mirror_axis: "x" = left and right halves match in the front view,
      "y" = front and back halves match (for example a mug whose handle points to +X).
    - "free": no useful symmetry (animal, sculpture).
-   If two classes fit, choose the one that needs fewer views (axisymmetric and prismatic
-   need one view; mirror and free need three).
+   If two classes fit, choose the one that needs fewer views (axisymmetric, prismatic and
+   radial need one view; mirror and free need three). An object on legs around a vertical
+   axis is always "radial", never "mirror": three views cannot place legs that stand off the
+   front-back and left-right lines.
 
 3. Orientation
    - Z is up, the object stands on Z = 0. X is width as seen from the front, Y is depth.
@@ -73,9 +81,11 @@ RULES
 OUTPUT: valid JSON only, no markdown, matching:
 {
   "object_phrase": string,
-  "symmetry": "axisymmetric" | "prismatic" | "mirror" | "free",
+  "symmetry": "axisymmetric" | "prismatic" | "radial" | "mirror" | "free",
   "mirror_axis": "x" | "y" | null,
   "appendage": string | null,
+  "radial_count": integer | null,
+  "body_outline": "round" | "polygon",
   "bbox_mm": {"W": number, "D": number, "H": number},
   "size_source": "user" | "estimate",
   "layer_height_mm": number,

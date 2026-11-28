@@ -18,12 +18,12 @@ from .config import Settings, get_settings
 from .espresso import prompts as esp_prompts
 from .espresso.client import EspressoClient, EspressoError, ImageRejected, KeyExpired, UnsupportedRequest
 from .espresso.reference_image import ReferenceImage
-from .geometry import export, hull, profile, slicing, solids
+from .geometry import export, hull, profile, radial, slicing, solids
 from .llm.gemini import get_llm
 from .spec import Question, ShapeSpec, default_layer_height
 from .vision import silhouette
 
-SUPPORTED = {"axisymmetric", "prismatic", "mirror"}
+SUPPORTED = {"axisymmetric", "prismatic", "radial", "mirror"}
 RIM_PART = re.compile(r"\b(opening|interior|inside|rim|mouth)\b", re.I)
 
 
@@ -179,6 +179,11 @@ async def _evaluate_inner(run: Run, llm, spec: ShapeSpec, view: str, i: int, pro
         if spec.symmetry == "axisymmetric" and view == "front":
             iou, _ = silhouette.mirror_iou(sil.mask)
             gates["G5_mirror"] = {"pass": iou >= 0.92, "iou": round(iou, 3)}
+        elif spec.symmetry == "radial" and view == "front":
+            # looser: legs drawn from a little above are not quite symmetric, and the view is
+            # symmetrised before the legs are read
+            iou, _ = silhouette.mirror_iou(sil.mask)
+            gates["G5_mirror"] = {"pass": iou >= 0.85, "iou": round(iou, 3)}
         elif (ia := hull.symmetric_image_axis(spec, view)) is not None:
             # looser than axisymmetric: these views are symmetrised before the hull anyway
             iou = hull.view_mirror_iou(sil.mask, ia)
@@ -312,6 +317,19 @@ async def run(description: str, *, spec: ShapeSpec | None = None, height_mm: flo
             notes.append(f"footprint {W:.1f} x {D:.1f} mm from the drawing's proportions")
             contours = profile.mask_contours_mm(c.sil.mask, W, D)
             solid = solids.extrude(contours, spec.bbox_mm.H, spec.interior)
+        elif spec.symmetry == "radial":
+            rb = radial.build(accepted["front"].sil.mask, spec)
+            spec.bbox_mm.W, spec.bbox_mm.D = rb.W, rb.D
+            Image.fromarray(rb.mask).save(rd / "masks" / "radial_front.png")
+            volume = {"method": "radial legs from the front view", "mirror_axis": None,
+                      "detail": f"{spec.radial_count} legs at {', '.join(f'{a:g}°' for a in rb.angles_deg)} "
+                                f"from +X, {spec.body_outline} top",
+                      "mirror_iou": {"front": rb.mirror_iou}, "gates": rb.gates,
+                      "masks": {"front": "masks/radial_front.png"}}
+            if not rb.gates["G9_reprojection"]["pass"]:
+                best_effort.append(f"the solid matches only {rb.gates['G9_reprojection']['front']:.0%} of the "
+                                   f"front view: the legs may not be {spec.radial_count} evenly spaced")
+            solid = rb.solid
         else:  # mirror: visual hull of the three views
             rim_views = {v for v, c in accepted.items() if any(RIM_PART.search(n or "") for n in c.sil.dropped)}
             hb = hull.build({v: c.sil.mask for v, c in accepted.items()}, spec, rim_views)
@@ -411,7 +429,8 @@ def _write_report(rd: Path, res: dict) -> None:
         lines.append("")
     vol = res.get("volume")
     if vol:
-        lines += ["## Volume", "", f"- Method: {vol['method']}, mirror plane {vol['mirror_axis'].upper()} = 0"
+        how = (f"mirror plane {vol['mirror_axis'].upper()} = 0" if vol.get("mirror_axis") else vol.get("detail", ""))
+        lines += ["## Volume", "", f"- Method: {vol['method']}, {how}"
                   + (f", {vol['flipped_view']} view mirrored" if vol.get("flipped_view") else ""), "",
                   "| Gate | Pass | Detail |", "| --- | --- | --- |"]
         for g, d in vol["gates"].items():

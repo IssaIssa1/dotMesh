@@ -7,12 +7,15 @@ from typing import Literal
 
 from pydantic import BaseModel, Field, model_validator
 
-Symmetry = Literal["axisymmetric", "prismatic", "mirror", "free"]
+Symmetry = Literal["axisymmetric", "prismatic", "radial", "mirror", "free"]
 View = Literal["front", "side", "top"]
 
 VIEWS_BY_SYMMETRY: dict[str, list[str]] = {
     "axisymmetric": ["front"],
     "prismatic": ["top"],
+    # legs around a vertical axis: the top view adds nothing a visual hull could use (see
+    # geometry/radial.py), and Espresso drew it as another elevation anyway
+    "radial": ["front"],
     "mirror": ["front", "side", "top"],
     "free": ["front", "side", "top"],
 }
@@ -49,6 +52,11 @@ class ShapeSpec(BaseModel):
     # Part that sticks out to +X (handle, spout, arm). View templates place it per view,
     # so object_phrase never carries view-relative words like "on the right".
     appendage: str | None = None
+    # Radial objects: how many identical legs stand evenly around the vertical axis, and
+    # the top's outline seen from above (a circle, or a rounded regular polygon with a leg
+    # under each corner).
+    radial_count: int | None = Field(default=None, ge=2, le=12)
+    body_outline: Literal["round", "polygon"] = "round"
     views: list[View] = []
     bbox_mm: BBox
     size_source: Literal["user", "estimate"] = "estimate"
@@ -78,6 +86,8 @@ class ShapeSpec(BaseModel):
                 self.views = ["front", "top"]  # type: ignore[assignment]
             elif not self.mirror_axis:
                 self.mirror_axis = "x"
+        if self.symmetry == "radial" and not self.radial_count:
+            raise ValueError("radial_count (the number of legs) is required for a radial object")
         if self.reference_view and self.reference_view not in self.views:
             # a round object looks the same from the side as from the front
             same = {"axisymmetric": "front"}.get(self.symmetry)
