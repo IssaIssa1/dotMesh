@@ -17,6 +17,7 @@ from dataclasses import dataclass, field
 import numpy as np
 from manifold3d import CrossSection, FillRule, JoinType, Manifold
 from scipy import ndimage
+from PIL import Image
 from scipy.spatial import cKDTree
 
 from ..spec import Interior, ShapeSpec
@@ -115,10 +116,18 @@ def body_without_appendage(mask: np.ndarray) -> tuple[np.ndarray, float]:
     return (_crop(body) if body.any() else mask), n / 2
 
 
-def body_span(mask: np.ndarray) -> tuple[float, int]:
-    """Axis column (px) and width (px) of the body, the part symmetric about its own line."""
+def body_span(mask: np.ndarray, memo: dict | None = None) -> tuple[float, int]:
+    """Axis column (px) and width (px) of the body, the part symmetric about its own line.
+    `memo` keeps results for masks that stay alive during one build (the search is the most
+    expensive step there, and the same masks are asked for again on every carve)."""
+    key = (mask.__array_interface__["data"][0], mask.shape, mask.strides)
+    if memo is not None and key in memo:
+        return memo[key]
     body, axis = body_without_appendage(mask)
-    return axis, body.shape[1]
+    out = (axis, body.shape[1])
+    if memo is not None:
+        memo[key] = out
+    return out
 
 
 def _monotone_out(d: np.ndarray, tol: float) -> bool:
@@ -181,7 +190,12 @@ class Prepared:
     notes: list[str] = field(default_factory=list)
     mirror_iou: dict[str, float] = field(default_factory=dict)
     side_derived: bool = False
-    front_derived: bool = False
+    stand_in: str | None = None   # the view that could not be drawn and was stood in for
+    fit: float = 1.0              # how far the three drawn views disagree on the size (1 = not at all)
+
+    @property
+    def front_derived(self) -> bool:
+        return self.stand_in == "front"
 
 
 def end_on_front(h: int, aspect: float, rounded: bool) -> np.ndarray:
@@ -198,16 +212,77 @@ def end_on_front(h: int, aspect: float, rounded: bool) -> np.ndarray:
     return np.abs(x)[None, :] ** 3 + z[:, None] ** 3 <= 1
 
 
+def size_fit(front: np.ndarray, side: np.ndarray, top: np.ndarray) -> tuple[float, float, float]:
+    """W/H, D/H from three drawn views, and how far they disagree. Each axis is seen twice
+    (X: front and top, Y: side and top), so W:H from the front, D:H from the side and W:D
+    from the top over-determine the two unknowns; the least-squares fit in log space spreads
+    a disagreement over all three views (a cube root each) instead of stretching the top
+    view by all of it, as taking W from the front and D from the side did (the mouse's top
+    view was squashed 3x). The disagreement is (W:H / D:H) / W:D as drawn, 1 when they agree."""
+    af, as_, at = (m.shape[1] / m.shape[0] for m in (front, side, top))
+    e = np.log(af) - np.log(as_) - np.log(at)
+    return float(af * np.exp(-e / 3)), float(as_ * np.exp(e / 3)), float(np.exp(e))
+
+
+SIZE_SPREAD = 1.15    # the views' size disagreement spread over all three without comment (G7)
+SIZE_LIMIT = 1.5      # beyond this one view is not what it claims to be
+SAME_DRAWING = 0.95   # outline overlap (scaled to the same box) of the same picture drawn twice
+SAME_ASPECT = 0.10
+
+
+def _overlap(a: np.ndarray, b: np.ndarray, n: int = 160) -> float:
+    """IoU of two outlines each scaled to an n x n box (proportions compared separately)."""
+    sa = np.asarray(Image.fromarray(a).resize((n, n))) > 0
+    sb = np.asarray(Image.fromarray(b).resize((n, n))) > 0
+    return float((sa & sb).sum() / max(1, (sa | sb).sum()))
+
+
+def check_views(masks: dict[str, np.ndarray], spec: ShapeSpec) -> dict:
+    """Cross-view checks on the drawn views before the hull. The three must agree on the size
+    (front W:H over side D:H equals the top's W:D; the mouse's were 3x apart), and no two
+    may be the same picture (Espresso drew the stool's front again for the side: outline
+    overlap 0.98 at the same proportions). When either fails, the suspect is the view
+    furthest from the planner's proportions (spec.bbox_mm, the plan, not the built size).
+    Leaving it out is safe even when the views were right: two identical outlines carve the
+    same solid as one."""
+    a = {v: m.shape[1] / m.shape[0] for v, m in masks.items() if v in VIEWS}
+    b = spec.bbox_mm
+    planned = {"front": b.W / b.H, "side": b.D / b.H, "top": b.W / b.D}
+    out: dict = {"pass": True}
+    suspects: set[str] = set()
+    if all(v in a for v in VIEWS):
+        ratio = (a["front"] / a["side"]) / a["top"]
+        out["size_ratio"] = round(ratio, 3)
+        if not 1 / SIZE_LIMIT <= ratio <= SIZE_LIMIT:
+            suspects |= set(VIEWS)
+    same = {}
+    views = [v for v in VIEWS if v in a]
+    for i, p in enumerate(views):
+        for q in views[i + 1:]:
+            iou = _overlap(masks[p], masks[q])
+            same[f"{p}-{q}"] = round(iou, 3)
+            if iou > SAME_DRAWING and abs(np.log(a[p] / a[q])) < SAME_ASPECT:
+                suspects |= {p, q}
+    out["overlap"] = same
+    if suspects:
+        out["pass"] = False
+        out["suspect"] = max(sorted(suspects), key=lambda v: abs(np.log(a[v] / planned[v])))
+        out["off_plan"] = {v: round(a[v] / planned[v], 2) for v in sorted(suspects)}
+    return out
+
+
 def prepare(masks: dict[str, np.ndarray], spec: ShapeSpec, rim_views: set[str] = frozenset()) -> Prepared:
     """Symmetrise the views the mirror plane crosses, square drawn base (and rim) arcs, and
-    derive W and D: the front view fixes W:H, the side view D:H at the same H.
+    derive W and D: fitted to all three views when all are drawn (size_fit).
 
     Without a side view (an appendage cannot be drawn end-on), the side is the front view's
     body without the appendage, and D comes from the top view.
 
-    Without a front view (a long object such as a mouse or a car seen end-on comes back as
-    its side profile, which would set W to the length), D comes from the side view, W from
-    the top view's proportions, and the front is end_on_front."""
+    One view that could not be drawn (Espresso drew another view, or a three-quarter one)
+    is stood in for from the other two. Without a front (a long object such as a mouse seen
+    end-on comes back as its side profile), D comes from the side, W from the top view's
+    proportions, and the front is end_on_front. Without a side or a top, the missing one
+    is left uncarved, its size taken from the other two views."""
     axis = mirror_axis(spec)
     H = spec.bbox_mm.H
     out, notes, ious = {}, [], {}
@@ -235,21 +310,38 @@ def prepare(masks: dict[str, np.ndarray], spec: ShapeSpec, rim_views: set[str] =
                 notes.append("top view: opening filled; the cavity comes from the spec")
             m = filled
         out[v] = np.ascontiguousarray(m)
+    # a mirror object's appendage cannot be drawn end-on: its side is derived from the front
+    side_from_front = bool(spec.appendage) and axis is not None
+    if sum(v not in out for v in VIEWS) > 1 and not (side_from_front and set(out) == {"front", "top"}):
+        raise ValueError(f"the hull needs at least two drawn views; drawn: {', '.join(out) or 'none'}")
     if "front" not in out:
-        if "side" not in out or "top" not in out:
-            raise ValueError("without a front view the hull needs a side and a top view")
         D = H * out["side"].shape[1] / out["side"].shape[0]
         W = D * out["top"].shape[1] / out["top"].shape[0]
         out["front"] = end_on_front(out["side"].shape[0], W / H, rounded=axis == "x")
         notes.append("front view not drawn (Espresso drew no end-on view): W from the top view's "
                      "proportions" + (", rounded across like a mirror object's cross-section"
                                       if axis == "x" else ", the front left uncarved"))
-        return Prepared(out, round(W, 2), round(D, 2), H, notes, ious, front_derived=True)
-    W = H * out["front"].shape[1] / out["front"].shape[0]
+        return Prepared(out, round(W, 2), round(D, 2), H, notes, ious, stand_in="front")
+    if "top" not in out:
+        if side_from_front:
+            raise ValueError("an object with an appendage needs a drawn top view")
+        W = H * out["front"].shape[1] / out["front"].shape[0]
+        D = H * out["side"].shape[1] / out["side"].shape[0]
+        w = out["front"].shape[1]
+        out["top"] = np.ones((max(1, int(round(w * D / W))), w), bool)
+        notes.append("top view not drawn: W from the front view, D from the side view, "
+                     "the top left uncarved")
+        return Prepared(out, round(W, 2), round(D, 2), H, notes, ious, stand_in="top")
+    if "side" not in out and not side_from_front:
+        W = H * out["front"].shape[1] / out["front"].shape[0]
+        D = W * out["top"].shape[0] / out["top"].shape[1]
+        h = out["front"].shape[0]
+        out["side"] = np.ones((h, max(1, int(round(h * D / H)))), bool)
+        notes.append("side view not drawn: D from the top view's proportions, the side left uncarved")
+        return Prepared(out, round(W, 2), round(D, 2), H, notes, ious, stand_in="side")
     derived = "side" not in out
-    if derived and axis is None:
-        raise ValueError("a free object needs a drawn side view")
     if derived:
+        W = H * out["front"].shape[1] / out["front"].shape[0]
         out["side"] = np.ascontiguousarray(body_without_appendage(out["front"])[0])
         # the top view's body is scaled isotropically onto the front view's (registered_top)
         D = out["top"].shape[0] * _top_scale(out["front"], out["top"], W)
@@ -257,16 +349,20 @@ def prepare(masks: dict[str, np.ndarray], spec: ShapeSpec, rim_views: set[str] =
                      "end-on); depth from the top view")
         notes.append("top view placed on the front view by the body; the appendage's length "
                      "follows the front view")
-    else:
-        D = H * out["side"].shape[1] / out["side"].shape[0]
-    return Prepared(out, round(W, 2), round(D, 2), H, notes, ious, derived)
+        return Prepared(out, round(W, 2), round(D, 2), H, notes, ious, side_derived=True)
+    w_h, d_h, fit = size_fit(out["front"], out["side"], out["top"])
+    W, D = H * w_h, H * d_h
+    if abs(np.log(fit)) > 0.01:
+        notes.append(f"the three views disagree on the size by {abs(fit - 1):.0%}: W and D fitted to all "
+                     f"three, each view stretched by {abs(np.exp(abs(np.log(fit)) / 3) - 1):.1%}")
+    return Prepared(out, round(W, 2), round(D, 2), H, notes, ious, fit=fit)
 
 
 # ---------------------------------------------------------------------------- solids
 
-def _top_scale(front: np.ndarray, top: np.ndarray, W: float) -> float:
+def _top_scale(front: np.ndarray, top: np.ndarray, W: float, memo: dict | None = None) -> float:
     """mm per top-view pixel that makes the top view's body as wide as the front view's."""
-    return (body_span(front)[1] * W / front.shape[1]) / body_span(top)[1]
+    return (body_span(front, memo)[1] * W / front.shape[1]) / body_span(top, memo)[1]
 
 
 def _clean(cs: CrossSection) -> CrossSection:
@@ -286,7 +382,8 @@ def _densify(c: np.ndarray, step: float) -> np.ndarray:
     return c[i] + (nxt[i] - c[i]) * t[:, None]
 
 
-def registered_top(front: np.ndarray, top: np.ndarray, W: float, D: float) -> CrossSection:
+def registered_top(front: np.ndarray, top: np.ndarray, W: float, D: float,
+                   memo: dict | None = None) -> CrossSection:
     """The top view placed on the front view piecewise along X. The body is scaled
     isotropically so it is as wide as the front view's body and sits on it; beyond each body
     edge, the appendage is stretched to the front view's extent on that side, because the
@@ -294,9 +391,9 @@ def registered_top(front: np.ndarray, top: np.ndarray, W: float, D: float) -> Cr
     Stretching both views to one overall width instead misplaces the body whenever the two
     drawings give the appendage different lengths: the hull then cuts a flat face into the
     body, or, scaled on the body alone, cuts through the handle loop."""
-    s = _top_scale(front, top, W)
+    s = _top_scale(front, top, W, memo)
     tw = top.shape[1] * s
-    (fa, fbw), (ta, _) = body_span(front), body_span(top)
+    (fa, fbw), (ta, _) = body_span(front, memo), body_span(top, memo)
     fx = (fa + 0.5) * W / front.shape[1] - W / 2    # body axis, front frame (mm)
     tx = (ta + 0.5) * s - tw / 2                    # body axis, centred top frame (mm)
     half = fbw * W / front.shape[1] / 2
@@ -475,9 +572,14 @@ def build(masks: dict[str, np.ndarray], spec: ShapeSpec, rim_views: set[str] = f
     prep = prepare(masks, spec, rim_views)
     W, D, H = prep.W, prep.D, prep.H
     notes = list(prep.notes)
-    notes.append(f"W {W} mm from the {'top' if prep.front_derived else 'front'} view, D {D} mm from the "
-                 f"{'top' if prep.side_derived else 'side'} view, H {H} mm from the spec")
-    drawn = [v for v in VIEWS if not (v == "front" and prep.front_derived)]
+    src = {"front": ("the top view", "the side view"), "side": ("the front view", "the top view"),
+           "top": ("the front view", "the side view")}.get(prep.stand_in)
+    if prep.side_derived:
+        src = ("the front view", "the top view")
+    notes.append(f"W {W} mm and D {D} mm from " + (f"{src[0]} and {src[1]}" if src else "all three views")
+                 + f", H {H} mm from the spec")
+    drawn = [v for v in VIEWS if v != prep.stand_in]
+    memo: dict = {}  # body spans of the masks below, which stay alive for the whole build
 
     # Two views share each axis (front and side: Z; front and top: X; side and top: Y), and
     # where their outlines have vertices at exactly the same coordinate (identical drawings,
@@ -494,11 +596,10 @@ def build(masks: dict[str, np.ndarray], spec: ShapeSpec, rim_views: set[str] = f
     def carve(ms, nudge):
         secs = {v: section(ms[v], v, W, D, H) for v in VIEWS}
         if prep.side_derived:
-            secs["top"] = registered_top(ms["front"], ms["top"], W, D)
+            secs["top"] = registered_top(ms["front"], ms["top"], W, D, memo)
         secs["side"] = secs["side"].translate((0, nudge))
         secs["top"] = secs["top"].translate((nudge, nudge))
-        hull = intersect(secs, W, D, H)
-        return secs, hull, {v: reprojection_iou(hull, v, secs[v]) for v in VIEWS}
+        return secs, intersect(secs, W, D, H)
 
     # A horizontal axis no mirror pins down is shared by the top view and one other; that
     # one may be drawn facing the other way (a handle on the left). Mismatched views carve
@@ -520,7 +621,8 @@ def build(masks: dict[str, np.ndarray], spec: ShapeSpec, rim_views: set[str] = f
                      f"one as drawn)")
 
     for attempt, nudge in enumerate(nudges):
-        secs, hull, ious = carved if attempt == 0 else carve(prep.masks, nudge)
+        secs, hull = carved if attempt == 0 else carve(prep.masks, nudge)
+        ious = {v: reprojection_iou(hull, v, secs[v]) for v in drawn}  # only for the solid kept
         hull, solid_notes = _main_hull(hull)
         solid, hollow_notes = _hollowed(hull, secs, spec, W, D, H)
         solid_notes += hollow_notes
@@ -535,12 +637,11 @@ def build(masks: dict[str, np.ndarray], spec: ShapeSpec, rim_views: set[str] = f
         "G9_reprojection": {"pass": min(ious[v] for v in drawn) >= 0.90,
                             **{v: round(ious[v], 3) for v in drawn}},
     }
-    if not (prep.side_derived or prep.front_derived):
-        # G7: the top view must agree with W and D found from the front and side
-        top_aspect = prep.masks["top"].shape[1] / prep.masks["top"].shape[0]
-        ratio = top_aspect / (W / D)
-        gates["G7_cross_view"] = {"pass": 1 / 1.15 <= ratio <= 1.15, "top_aspect": round(top_aspect, 3),
-                                  "front_side_aspect": round(W / D, 3)}
+    if not (prep.side_derived or prep.stand_in):
+        # G7: the three drawn views agree on the size (W and D are fitted to all three)
+        a = {v: prep.masks[v].shape[1] / prep.masks[v].shape[0] for v in VIEWS}
+        gates["G7_cross_view"] = {"pass": 1 / 1.15 <= prep.fit <= 1.15, "top_aspect": round(a["top"], 3),
+                                  "front_side_aspect": round(a["front"] / a["side"], 3)}
     solid = solid.translate((0, 0, -solid.bounding_box()[2]))  # back onto Z = 0 (see nudge)
     x0, y0, _, x1, y1, _ = solid.bounding_box()  # the solid's own size, after carving
     return Hull(Solid(solid, notes), axis, round(x1 - x0, 2), round(y1 - y0, 2), prep.masks, gates, flipped,
