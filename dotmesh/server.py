@@ -9,6 +9,7 @@ import io
 import json
 import zipfile
 from pathlib import Path
+from typing import Literal
 
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
@@ -25,17 +26,24 @@ app = FastAPI(title="dotMesh")
 _tasks: dict[str, asyncio.Task] = {}
 
 
+class PhotoIn(BaseModel):
+    image: str = Field(max_length=36_000_000)  # data URL (data:image/...;base64,...)
+    view: Literal["front", "side", "top"] | None = None  # the side it shows, if the user said
+
+
 class GenerateRequest(BaseModel):
     description: str = Field(default="", max_length=300)
     height_mm: float | None = Field(default=None, gt=0, le=2000)
     layer_mm: float | None = Field(default=None, gt=0, le=50)
     # a reference photo of the user's own object, as a data URL (data:image/...;base64,...)
     image: str | None = Field(default=None, max_length=36_000_000)
+    # or several: one per side Espresso cannot draw well (front, side, top)
+    images: list[PhotoIn] = Field(default=[], max_length=3)
 
     @model_validator(mode="after")
     def _something_to_draw(self) -> "GenerateRequest":
         self.description = self.description.strip()
-        if len(self.description) < 2 and not self.image:
+        if len(self.description) < 2 and not self.image and not self.images:
             raise ValueError("describe the object or attach a photo of it")
         return self
 
@@ -64,19 +72,21 @@ def _run_dir(run_id: str) -> Path:
 
 @app.post("/api/generate")
 async def generate(req: GenerateRequest):
-    image = None
-    if req.image:
+    photos = ([PhotoIn(image=req.image)] if req.image else []) + req.images
+    images, views = [], []
+    for k, p in enumerate(photos):
         try:  # checked before the run starts, so a bad picture is a 400 with the reason
-            image = reference_image.from_data_url(req.image)
+            images.append(reference_image.from_data_url(p.image))
         except reference_image.BadImage as e:
-            raise HTTPException(400, f"reference photo: {e}") from e
+            raise HTTPException(400, f"reference photo{f' {k + 1}' if len(photos) > 1 else ''}: {e}") from e
+        views.append(p.view)
     rd = new_run_dir(settings, req.description or "from photo")
     (rd / "status.json").write_text(json.dumps({"stage": "queued", "message": "starting", "events": []}))
 
     async def job():
         try:
             await run(req.description, height_mm=req.height_mm, layer_mm=req.layer_mm, run_dir=rd,
-                      image=image)
+                      images=images, image_views=views)
         except NeedsInput:
             pass  # status.json already holds the question
         except Exception:  # noqa: BLE001 - status.json already holds the error

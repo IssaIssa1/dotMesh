@@ -194,7 +194,13 @@ function selectPlate(i) {
 // ---------- panels ----------
 function renderPanels(res, man) {
   const figs = [];
-  if (res.reference_image) figs.push(`<figure><img src="/runs/${res.id}/${res.reference_image}" alt="your photo"><figcaption>your photo</figcaption></figure>`);
+  const photos = res.reference_images || (res.reference_image ? [res.reference_image] : []);
+  photos.forEach((name, k) => {
+    const v = (res.spec.photo_views || [])[k];
+    const traced = v && res.views[v]?.from_image;
+    figs.push(`<figure><img src="/runs/${res.id}/${name}" alt="your photo"><figcaption>your photo` +
+      (traced ? ` (traced for the ${v} view)` : photos.length > 1 ? " (shaped the plan)" : "") + `</figcaption></figure>`);
+  });
   figs.push(...Object.entries(res.views).map(([v, info]) =>
     `<figure><img src="/runs/${res.id}/${info.png}" alt="${v} view"><figcaption>${v} view (${info.from_image ? "traced from your photo, " : ""}used for the shape)</figcaption></figure>`));
   if (res.reference) figs.push(`<figure><img src="/runs/${res.id}/${res.reference}" alt="reference"><figcaption>${res.reference_image ? "Espresso's labelled drawing of your photo" : "reference picture"}</figcaption></figure>`);
@@ -223,7 +229,9 @@ function log(text, cls = "") {
 // the browser cannot decode (an iPhone's HEIC, outside Safari) is converted by the server.
 const PHOTO_HINT = $("photoHint").innerHTML;
 const HEIC_NAME = /\.(heic|heif)$/i;
-state.image = null;
+const MAX_PHOTOS = 3;
+// each { src: JPEG data URL, name, view: "" (the planner decides) | "front" | "side" | "top" }
+state.images = [];
 
 // Chrome can leave a HEIC file's type blank, so the name counts too.
 const isPicture = (file) => file.type.startsWith("image/") || HEIC_NAME.test(file.name || "");
@@ -255,54 +263,67 @@ async function jpegOnServer(file) {
   return (await r.json()).image;
 }
 
-async function setPhoto(file) {
+async function addPhoto(file) {
   if (!file) return;
   if (!isPicture(file)) { log("That file is not a picture.", "err"); return; }
+  if (state.images.length >= MAX_PHOTOS) { log(`Up to ${MAX_PHOTOS} photos: one per side.`, "err"); return; }
+  let src;
   try {
-    state.image = await jpegInBrowser(file);
+    src = await jpegInBrowser(file);
   } catch {
     try {
       log(`Converting ${file.name || "the photo"}: this browser cannot open it`);
-      state.image = await jpegOnServer(file);
+      src = await jpegOnServer(file);
     } catch (e) {
       log(`That picture could not be read (${e.message}); try a PNG, JPEG, WebP or HEIC.`, "err");
       return;
     }
   }
-  $("photoPrev").src = state.image;
-  $("photoPrev").hidden = $("photoClear").hidden = false;
-  $("photoHint").innerHTML = `<b>${esc(file.name || "pasted photo")}</b>: the solid copies this object. Words are optional now.`;
+  state.images.push({ src, name: file.name || "pasted photo", view: "" });
+  renderPhotos();
 }
 
-function clearPhoto() {
-  state.image = null;
+const addPhotos = async (files) => { for (const f of [...(files || [])]) await addPhoto(f); };
+
+// Espresso draws a photo from the photo's own viewpoint, so a straight-on photo of a side it
+// cannot draw (a mouse from the front, a stool level from the side) is how that view is made.
+function renderPhotos() {
+  const opts = [["", "which side? (auto)"], ["front", "front"], ["side", "side (from the right)"], ["top", "top (from above)"]];
+  $("photoList").innerHTML = state.images.map((p, i) =>
+    `<div class="ph"><img src="${p.src}" alt="photo ${i + 1}"><span title="${esc(p.name)}">${esc(p.name)}</span>` +
+    `<select data-i="${i}">${opts.map(([v, t]) => `<option value="${v}"${p.view === v ? " selected" : ""}>${t}</option>`).join("")}</select>` +
+    `<button type="button" class="ghost" data-i="${i}">Remove</button></div>`).join("");
+  $("photoList").querySelectorAll("select").forEach((e) => { e.onchange = () => { state.images[+e.dataset.i].view = e.value; }; });
+  $("photoList").querySelectorAll("button").forEach((e) => { e.onclick = () => { state.images.splice(+e.dataset.i, 1); renderPhotos(); }; });
+  $("photoHint").innerHTML = state.images.length
+    ? `<b>+ Another photo</b>: ${state.images.length} of ${MAX_PHOTOS}. The solid copies this object; words are optional now.`
+    : PHOTO_HINT;
   $("photo").value = "";
-  $("photoPrev").hidden = $("photoClear").hidden = true;
-  $("photoHint").innerHTML = PHOTO_HINT;
 }
 
-$("photo").onchange = (e) => setPhoto(e.target.files[0]);
-$("photoClear").onclick = (e) => { e.preventDefault(); clearPhoto(); };
+$("photo").onchange = (e) => addPhotos(e.target.files);
 $("photoBox").addEventListener("dragover", (e) => { e.preventDefault(); $("photoBox").classList.add("drag"); });
 $("photoBox").addEventListener("dragleave", () => $("photoBox").classList.remove("drag"));
 $("photoBox").addEventListener("drop", (e) => {
   e.preventDefault();
   $("photoBox").classList.remove("drag");
-  setPhoto(e.dataTransfer.files[0]);
+  addPhotos(e.dataTransfer.files);
 });
 document.addEventListener("paste", (e) => {
-  const f = [...(e.clipboardData?.files || [])].find((x) => x.type.startsWith("image/"));
-  if (f) { e.preventDefault(); setPhoto(f); }
+  const fs = [...(e.clipboardData?.files || [])].filter((x) => x.type.startsWith("image/"));
+  if (fs.length) { e.preventDefault(); addPhotos(fs); }
 });
 
 async function generate() {
   const description = $("desc").value.trim();
-  if (!description && !state.image) return;
+  const n = state.images.length;
+  if (!description && !n) return;
   $("go").disabled = true;
   $("log").innerHTML = "";
-  log(state.image ? (description ? `“${description}” + your photo` : "your photo") : `“${description}”`);
+  const photos = n === 1 ? "your photo" : `${n} photos`;
+  log(n ? (description ? `“${description}” + ${photos}` : photos) : `“${description}”`);
   const body = { description };
-  if (state.image) body.image = state.image;
+  if (n) body.images = state.images.map((p) => ({ image: p.src, view: p.view || null }));
   if (+$("height").value) body.height_mm = +$("height").value;
   if (+$("layerh").value) body.layer_mm = +$("layerh").value;
   try {
