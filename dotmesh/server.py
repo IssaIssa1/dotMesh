@@ -40,6 +40,21 @@ class GenerateRequest(BaseModel):
         return self
 
 
+class PhotoRequest(BaseModel):
+    image: str = Field(max_length=36_000_000)  # data URL, as for /api/generate
+
+
+@app.post("/api/photo")
+def photo(req: PhotoRequest):
+    """A picture the browser cannot decode itself (HEIC in Chrome and Firefox), returned as
+    the JPEG the run would use, for the preview and the upload."""
+    try:
+        image = reference_image.from_data_url(req.image)
+    except reference_image.BadImage as e:
+        raise HTTPException(400, f"reference photo: {e}") from e
+    return {"image": image.data_url(), "width": image.width, "height": image.height}
+
+
 def _run_dir(run_id: str) -> Path:
     d = (settings.runs_dir / run_id).resolve()
     if d.parent != settings.runs_dir.resolve() or not d.is_dir():

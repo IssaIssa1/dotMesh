@@ -18,7 +18,7 @@ def main() -> int:
     ap.add_argument("description", nargs="?", default="",
                     help="what the object is; optional with --image")
     ap.add_argument("--image", type=Path,
-                    help="reference photo of your own object (PNG, JPEG or WebP; one thing, plain background)")
+                    help="reference photo of your own object (PNG, JPEG, WebP or HEIC; one thing, plain background)")
     ap.add_argument("--height", type=float, help="object height in mm")
     ap.add_argument("--layer", type=float, help="layer height in mm")
     ap.add_argument("--spec", type=Path, help="skip the planner and use this spec.json")

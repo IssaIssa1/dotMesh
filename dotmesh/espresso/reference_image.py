@@ -2,8 +2,8 @@
 
 Espresso takes at most one picture per request: a PNG, JPEG or WebP of at most 5 MB, sent
 as a base64 data URL (a link is not fetched). Any picture Pillow can read is accepted here
-and re-encoded as a JPEG on white, so phone photos (EXIF rotation, 12 MP), transparent
-product shots and GIFs all arrive in a form Espresso takes. What draws best is one thing on
+and re-encoded as a JPEG on white, so phone photos (EXIF rotation, 12 MP, HEIC from an
+iPhone), transparent product shots and GIFs all arrive in a form Espresso takes. What draws best is one thing on
 a plain background, so transparency becomes white rather than black.
 """
 from __future__ import annotations
@@ -15,6 +15,9 @@ import io
 from dataclasses import dataclass
 
 from PIL import Image, ImageOps, UnidentifiedImageError
+from pillow_heif import register_heif_opener
+
+register_heif_opener()  # iPhones save photos as HEIC, which Pillow alone cannot read
 
 MAX_BYTES = 5 * 1024 * 1024  # Espresso's limit for the picture itself
 MAX_UPLOAD_BYTES = 25 * 1024 * 1024  # what we accept before normalising
@@ -53,7 +56,7 @@ def load(raw: bytes) -> ReferenceImage:
         im = Image.open(io.BytesIO(raw))
         im.load()
     except (UnidentifiedImageError, OSError, Image.DecompressionBombError) as e:
-        raise BadImage("that file is not a picture that can be read (use PNG, JPEG or WebP)") from e
+        raise BadImage("that file is not a picture that can be read (use PNG, JPEG, WebP or HEIC)") from e
     im = ImageOps.exif_transpose(im)  # phone photos are stored sideways with a rotation tag
     if im.mode in ("RGBA", "LA", "PA") or (im.mode == "P" and "transparency" in im.info):
         rgba = im.convert("RGBA")
