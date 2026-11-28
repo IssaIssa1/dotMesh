@@ -242,10 +242,15 @@ def test_pipeline_builds_a_mirror_object_offline(tmp_path, monkeypatch):
         "isometric": espresso_svg(body),
     }
 
+    def view_of(prompt):  # any wording: two are drawn at once, and either may be handled first
+        p = prompt.lower()
+        return ("isometric" if "isometric" in p else "top view" if "top view" in p or "directly above" in p
+                else "side elevation" if any(k in p for k in ("side elevation", "right side view", "seen from the right"))
+                else "front elevation")
+
     class FakeEspresso:
         async def draw(self, prompt, **kw):
-            svg = next(v for k, v in svgs.items() if k in prompt)
-            return Drawing(prompt, svg, None, True, 0.0, "k", "call")
+            return Drawing(prompt, svgs[view_of(prompt)], None, True, 0.0, "k", "call")
 
     class FakeJudge:
         async def judge(self, png, spec, view, **kw):

@@ -21,7 +21,7 @@ Command line, without the web app:
 
 In the web app, drop, paste or pick a photo under the description.
 
-Each run writes `runs/<id>/`: `spec.json`, the drawings in `views/`, `masks/`, `mesh.stl`,
+Each run writes `runs/<id>/`: `plan.json` (the plan as made), `spec.json`, the drawings in `views/`, `masks/`, `mesh.stl`,
 `mesh.glb`, `slices/` (one SVG per layer plus `manifest.json`), `report.md` and `calls.jsonl`,
 plus `reference_image.jpg` when a photo was given.
 
@@ -47,6 +47,38 @@ photo in the browser; a picture the browser cannot open (HEIC outside Safari) go
 
 Round things photograph best: a level, side-on photo of a vase or bottle is its whole shape.
 Use one object on a plain background.
+
+## Gemini route (comparison)
+
+F13's views do not always agree with each other (a long object's front comes back as its
+side; the top grows a cable the photo does not have), and the visual hull takes them at
+their word. The Gemini route builds the same object a second way, to compare against:
+
+- **Input**: tick the pictures Gemini may see: your photo, F13's accepted front, side and
+  top drawings, F13's labelled drawing of the photo. Nothing ticked means words only.
+  Every variant starts from the planner's spec (`plan.json`, saved before the drawings set
+  W and D), so a variant without F13 pictures gets nothing from F13.
+- **Output**: Gemini returns 8 to 40 horizontal cross-sections (superellipses, or polygons
+  for outlines like gear teeth). Matching superellipses of neighbouring sections are lofted
+  as the convex hull of their two outlines, anything else is extruded straight up, and the
+  pieces are unioned (`geometry/sections.py`): always watertight, scaled to the planned H.
+- **Compare**: each variant lands in `runs/<id>/variants/<variant>/` with its own mesh,
+  slices, `sections.json`, Gemini's raw reply and `variant.json` (size, volume, time, and
+  volume IoU with the F13 solid, best of four turns since which end is the front is a guess).
+  The viewer's "Compare routes" table lists them; click a row to see its layers, or press
+  Compare for all solids side by side.
+
+In the web app, "Also run on Generate" adds a variant to every new run, and "Run on this
+object" adds one to the open run with the ticked pictures: same F13 drawings, different
+inputs, so the effect of each picture shows. From the command line:
+
+```sh
+.venv/bin/python -m dotmesh --image mouse.jpg --gemini photo,front,side,top
+.venv/bin/python -m dotmesh --reslice runs/<id> --gemini photo          # one more variant
+```
+
+The model is `GEMINI_SLICER_MODEL` (default: the planner's). A variant takes 2 to 3 minutes
+with `gemini-3.1-pro-preview` and never holds up or changes the F13 result.
 
 Tests: `.venv/bin/python -m pytest -q tests`
 

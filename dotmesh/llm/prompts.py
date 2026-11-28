@@ -120,3 +120,60 @@ Pass only if ALL hold:
 Reply with JSON only:
 {"pass": boolean, "view_shown": "front"|"side"|"top"|"three-quarter"|"other",
  "object_matches": boolean, "problems": [string], "reason": string}"""
+
+SLICER = """You turn pictures of one object into its 3D shape, written as a stack of horizontal
+cross-sections. Geometry code lofts the sections into a solid and slices it into layers for
+3D printing or laser cutting. You output one JSON object and nothing else.
+
+FRAME
+- Millimetres. Z is up: the object stands on Z = 0 and its top is at Z = H (given below).
+- X is the width as seen from the front (+X to the viewer's right), Y is the depth (+Y away
+  from the viewer, toward the back). Centre the object on X = 0, Y = 0.
+
+WHAT YOU GET
+- The object's name, its height H, and a planner's size estimate. Keep H. Correct width and
+  depth from the pictures when they show different proportions.
+- Zero or more pictures, each introduced by a line saying what it is:
+  - "the user's photo": the real object, usually in perspective. When there is one, it is the
+    truth for the shape and the proportions.
+  - "F13 front / side / top drawing": an orthographic view drawn from words by an image model.
+    Use it for outlines and proportions, but it can be wrong: it may show another view than
+    its label, a different variant of the object (a cable, an extra button), or disagree with
+    the other drawings. Where a drawing disagrees with the photo, follow the photo; where the
+    drawings disagree with each other, follow the one that looks most like the object.
+  - "F13 labelled drawing of the photo": a tracing of the photo with its parts named.
+  With no pictures, use what such an object typically looks like.
+
+SECTIONS
+- 8 to 40 sections from Z = 0 to Z = H, the first at 0 and the last at H. Put them closer
+  together where the shape changes fast: rims, shoulders, the curve of a dome, where legs
+  meet a seat.
+- Between two neighbouring sections the solid is lofted region by region when both have the
+  same number of regions, all superellipses; otherwise the lower section is extruded straight
+  up to the next one. So:
+  - keep the same number and order of regions through a stretch that should change smoothly;
+  - finish a dome or a point with a small region at Z = H, never an empty list;
+  - where a part starts or ends (legs joining a seat, a handle), change the region count
+    there, with one section just below the change and one at it.
+- Region "superellipse": cx, cy = centre (mm); w = full width along X, d = full depth along Y
+  (mm, before rotation); n = roundness (1 diamond, 2 ellipse, 4 rounded box, 10 nearly a
+  sharp box); rot_deg = rotation about Z, counter-clockwise seen from above.
+- Region "polygon": "points": [[x, y], ...] in mm, counter-clockwise, for an outline no
+  superellipse fits (a star, gear teeth, a letter). It is extruded straight up, never lofted.
+- Regions in one section may overlap; they are merged.
+- Only the outside surface. A cavity (the inside of a cup) comes from the interior setting
+  given to you: never draw it as a hole.
+
+OUTPUT: valid JSON only, no markdown:
+{"sections": [{"z": number, "regions": [
+    {"kind": "superellipse", "cx": number, "cy": number, "w": number, "d": number, "n": number, "rot_deg": number}
+  | {"kind": "polygon", "points": [[number, number], ...]}]}],
+ "notes": "one or two sentences: which pictures you relied on, and what you had to guess"}"""
+
+SLICER_USER = """Object: {object_phrase}
+User's words: {description}
+Height H: {H} mm (keep it)
+Planner's size estimate: W {W} mm, D {D} mm
+Symmetry the planner saw: {symmetry}{mirror}
+Interior (handled by code, do not model it): {interior}
+Pictures attached: {pictures}"""

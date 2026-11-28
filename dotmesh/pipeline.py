@@ -14,6 +14,7 @@ from typing import Callable
 
 from PIL import Image
 
+from . import gemini_route
 from .config import Settings, get_settings
 from .espresso import prompts as esp_prompts
 from .espresso.client import EspressoClient, EspressoError, ImageRejected, KeyExpired, UnsupportedRequest
@@ -208,10 +209,15 @@ async def _evaluate_inner(run: Run, llm, spec: ShapeSpec, view: str, i: int, pro
 async def run(description: str, *, spec: ShapeSpec | None = None, height_mm: float | None = None,
               layer_mm: float | None = None, run_dir: Path | None = None,
               emit: Callable[[str, str], None] | None = None,
-              image: ReferenceImage | None = None) -> dict:
+              image: ReferenceImage | None = None, gemini_inputs: list[str] | None = None) -> dict:
     """`image` is a reference photo of the user's own object: the planner sees it, the view
     it shows straight on is drawn from it, and the viewer gets a labelled drawing of it.
-    The description may then be empty."""
+    The description may then be empty.
+
+    `gemini_inputs` (a list, possibly empty) also builds the object the Gemini way once the
+    F13 solid is done, from those pictures (see gemini_route.py), for comparison."""
+    if gemini_inputs is not None:
+        gemini_inputs = gemini_route.ordered(gemini_inputs)  # a typo fails before any call
     settings = get_settings()
     rd = run_dir or new_run_dir(settings, description or "from photo")
     for sub in ("views", "masks"):
@@ -247,6 +253,8 @@ async def run(description: str, *, spec: ShapeSpec | None = None, height_mm: flo
             spec.layer_height_mm = float(layer_mm)
         spec.layer_height_mm = spec.layer_height_mm or default_layer_height(spec.bbox_mm.H)
         (rd / "spec.json").write_text(spec.model_dump_json(indent=1))
+        # the plan as made, before the drawings set W and D: the Gemini route starts from it
+        (rd / "plan.json").write_text(spec.model_dump_json(indent=1))
         result["spec"] = spec.model_dump()
         if not description:  # photo only: name the run after what the planner saw
             description = r.description = result["description"] = spec.object_phrase
@@ -380,6 +388,14 @@ async def run(description: str, *, spec: ShapeSpec | None = None, height_mm: flo
         _write_report(rd, result)
         r.status("done", f"{manifest['layer_count']} layers, {status}", done=True, result="result.json")
 
+        gem_task = None
+        if gemini_inputs is not None:
+            async def gemini_variant():
+                if "labelled" in gemini_inputs:  # needs the labelled drawing: wait for it, never cancel it
+                    await asyncio.wait({ref_task}, timeout=150)
+                return await gemini_route.run_variant(rd, gemini_inputs, llm=llm)
+            gem_task = asyncio.create_task(gemini_variant())
+
         # the isometric picture is a bonus for the viewer: attach it when it arrives
         try:
             result["reference"] = await asyncio.wait_for(ref_task, timeout=150)
@@ -389,6 +405,8 @@ async def run(description: str, *, spec: ShapeSpec | None = None, height_mm: flo
             (rd / "result.json").write_text(json.dumps(result, indent=1))
             r.status("done", f"{manifest['layer_count']} layers, {status}", done=True,
                      result="result.json", reference=result["reference"])
+        if gem_task is not None:
+            result["gemini_variant"] = await gem_task  # kept in variants/, not in result.json
         return result
 
     except NeedsInput:

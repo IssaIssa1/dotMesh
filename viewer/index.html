@@ -128,6 +128,32 @@
   .run .st { font-size: 10.5px; }
   .run .st.failed, .run .st.needs_input, .run .st.error { color: var(--bad); }
   .run .st.running { color: var(--warn); }
+
+  /* Gemini route + compare */
+  .gem { display: grid; grid-template-columns: 1fr 1fr; gap: 4px 8px; font-size: 12.5px; }
+  .gem label, .gemauto { display: flex; align-items: center; gap: 6px; color: var(--text); cursor: pointer; }
+  .gem input, .gemauto input { width: auto; accent-color: var(--accent); margin: 0; }
+  .gemhint { font-size: 11.5px; color: var(--dim); margin: 6px 0; }
+  .gemrow { display: flex; align-items: center; gap: 8px; margin-top: 6px; }
+  .gemrow .gemauto { flex: 1; font-size: 12.5px; }
+  .gemrow button { padding: 6px 10px; font-size: 12px; }
+  table.cmp { width: 100%; border-collapse: collapse; font-size: 11.5px; }
+  table.cmp th { text-align: left; color: var(--dim); font-weight: 500; padding: 3px 4px; border-bottom: 1px solid var(--line); }
+  table.cmp td { padding: 5px 4px; border-bottom: 1px dashed var(--line); vertical-align: top; }
+  table.cmp tr.pick { cursor: pointer; }
+  table.cmp tr.pick:hover td { background: rgba(255,255,255,.03); }
+  table.cmp tr.on td { background: rgba(255,122,69,.10); }
+  table.cmp td.num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+  table.cmp .sw { display: inline-block; width: 8px; height: 8px; border-radius: 2px; margin-right: 5px; }
+  table.cmp .src { color: var(--dim); font-size: 10.5px; display: block; margin-top: 2px; }
+  table.cmp .err { color: var(--bad); }
+  table.cmp .wait { color: var(--warn); }
+  .cmpbar { display: flex; gap: 6px; margin-top: 8px; }
+  .cmpbar button { padding: 5px 10px; font-size: 12px; }
+  .cmplabel { position: absolute; transform: translate(-50%, 0); pointer-events: none; text-align: center;
+    font-size: 12px; color: var(--text); background: rgba(22,26,33,.85); border: 1px solid var(--line);
+    border-radius: 8px; padding: 4px 8px; white-space: nowrap; }
+  .cmplabel span { display: block; color: var(--dim); font-size: 11px; }
 </style>
 <script type="importmap">
 { "imports": {
@@ -156,6 +182,20 @@
     </div>
     <button id="go">Generate</button>
     <div class="chips" id="ideas"></div>
+    <h2>Gemini route</h2>
+    <div class="gem" id="gemInputs">
+      <label><input type="checkbox" value="photo"> your photo</label>
+      <label><input type="checkbox" value="front"> F13 front</label>
+      <label><input type="checkbox" value="side"> F13 side</label>
+      <label><input type="checkbox" value="top"> F13 top</label>
+      <label><input type="checkbox" value="labelled"> F13 labelled</label>
+    </div>
+    <div class="gemhint">Gemini gets only the ticked pictures and returns the object as cross-sections, built
+      next to the F13 solid. Nothing ticked: from words alone.</div>
+    <div class="gemrow">
+      <label class="gemauto"><input type="checkbox" id="gemAuto"> Also run on Generate</label>
+      <button class="ghost" id="gemRun" disabled title="Same F13 drawings, these pictures: a new variant of the open object">Run on this object</button>
+    </div>
     <h2>Progress</h2>
     <ul id="log"><li>Waiting for an idea.</li></ul>
     <h2>Recent</h2>
@@ -166,13 +206,14 @@
     <canvas id="c"></canvas>
     <div class="title" id="title"></div>
     <div class="empty" id="empty">Pick a recent object or generate a new one.</div>
+    <div id="cmplabels"></div>
     <section id="dev">
       <h3>F13 Espresso calls</h3>
       <div id="devhead">Pick a run or generate one.</div>
       <div id="devlist"></div>
     </section>
     <div class="hud">
-      <div class="seg"><button class="ghost on" id="mLayers">Layers</button><button class="ghost" id="mSolid">Solid</button></div>
+      <div class="seg"><button class="ghost on" id="mLayers">Layers</button><button class="ghost" id="mSolid">Solid</button><button class="ghost" id="mCompare" title="F13 and Gemini solids side by side">Compare</button></div>
       <label>Explode <input id="explode" type="range" min="1" max="4" step="0.01" value="1.6"></label>
       <label class="grow">Build <input id="build" type="range" min="0" max="1" step="1" value="1" style="width:100%"></label>
       <button class="ghost" id="play">Play</button>
@@ -180,6 +221,8 @@
   </main>
 
   <aside class="right">
+    <h2>Compare routes</h2>
+    <div id="cmp"><div class="gemhint">Pick an object.</div></div>
     <h2>Espresso drew</h2>
     <div class="pics" id="pics"></div>
     <h2>Layer</h2>
