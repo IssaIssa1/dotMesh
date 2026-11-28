@@ -457,18 +457,19 @@ def _flip(sil: silhouette.Silhouette, how: str | None) -> silhouette.Silhouette:
                                  sil.bbox_px, sil.aspect, sil.parts, sil.dropped, sil.gates)
 
 
-def faces_by_view(spec: ShapeSpec, faces: list[FaceEdit]) -> dict[str, FaceEdit]:
-    """The cube's faces as views. ValueError, in words for the user, when two faces give the
-    same view or a view the object needs has no face."""
-    by_view: dict[str, FaceEdit] = {}
+def faces_by_view(spec: ShapeSpec, faces: list[FaceEdit]) -> dict[str, list[FaceEdit]]:
+    """The cube's faces grouped by the view they give. A face and its opposite (front and
+    back) both give one view, and the same drawing may sit on any number of faces.
+    ValueError, in words for the user, when a view the object needs has no face."""
+    by_view: dict[str, list[FaceEdit]] = {}
+    seen: set[str] = set()
     for fe in faces:
         if fe.face not in FACES:
             raise ValueError(f"unknown face {fe.face!r}")
-        view = FACES[fe.face][0]
-        if view in by_view:
-            raise ValueError(f"the {by_view[view].face} and {fe.face} faces both give the {view} view: "
-                             f"keep one of them")
-        by_view[view] = fe
+        if fe.face in seen:
+            raise ValueError(f"the {fe.face} face is listed twice")
+        seen.add(fe.face)
+        by_view.setdefault(FACES[fe.face][0], []).append(fe)
     need = {"axisymmetric": [("front", "side")], "prismatic": [("top",)],
             "mirror": [("front",), ("top",)] + ([] if spec.appendage else [("side",)]),
             "free": [("front",), ("side",), ("top",)]}[spec.symmetry]
@@ -477,6 +478,25 @@ def faces_by_view(spec: ShapeSpec, faces: list[FaceEdit]) -> dict[str, FaceEdit]
             pairs = [f"{FACE_OF_VIEW[v]} (or {OPPOSITE[FACE_OF_VIEW[v]]})" for v in alts]
             raise ValueError(f"a {spec.symmetry} object needs a drawing on the {' or '.join(pairs)} face")
     return by_view
+
+
+def _combine(view: str, sils: list[silhouette.Silhouette]) -> silhouette.Silhouette:
+    """Two faces along one line of sight (front and back, already mirrored onto the front):
+    the solid can only fill what both outlines show, so the view is their intersection, each
+    stretched to the first one's frame."""
+    if len(sils) == 1:
+        return sils[0]
+    h, w = sils[0].mask.shape
+    m = sils[0].mask.copy()
+    for s in sils[1:]:
+        m &= np.asarray(Image.fromarray(s.mask.astype(np.uint8) * 255).resize((w, h), Image.NEAREST)) > 127
+    if not m.any():
+        raise ValueError(f"the drawings for the {view} view do not overlap at all")
+    ys, xs = np.nonzero(m)
+    m = np.ascontiguousarray(m[ys.min():ys.max() + 1, xs.min():xs.max() + 1])
+    dropped = sorted({n for s in sils for n in s.dropped})
+    return silhouette.Silhouette(m, m, (0, 0, m.shape[1], m.shape[0]), m.shape[1] / m.shape[0],
+                                 sils[0].parts, dropped, sils[0].gates)
 
 
 def rebuild(parent_id: str, faces: list[FaceEdit], *, run_dir: Path | None = None,
@@ -506,28 +526,35 @@ def rebuild(parent_id: str, faces: list[FaceEdit], *, run_dir: Path | None = Non
         r.status("plan", f"rebuilding from your edits: {', '.join(f'{fe.face} face' for fe in faces)}")
         sils: dict[str, silhouette.Silhouette] = {}
         result["views"], result["faces"] = {}, {}
-        for view, fe in by_view.items():
-            svg, removed = silhouette.remove_parts(fe.svg, set(fe.drop))
-            stem = f"{view}_edited"
-            (rd / "views" / f"{stem}.svg").write_text(svg)
-            (rd / "views" / f"{stem}_source.svg").write_text(fe.svg)
-            png = silhouette.render_png(svg, long_side=768)
-            (rd / "views" / f"{stem}.png").write_bytes(png)
-            sil = silhouette.extract(svg, view, name_rule=False)
-            if sil.mask.size <= 4 or not sil.mask.any():
-                raise ValueError(f"the {fe.face} face's drawing has nothing left to build from")
-            sil.dropped = removed  # the user's removals: a removed rim oval squares the rim
-            sil = _flip(sil, FACES[fe.face][1])
-            Image.fromarray(sil.mask).save(rd / "masks" / f"{stem}.png")
+        for view, group in by_view.items():
+            per_face = []
+            for fe in group:
+                svg, removed = silhouette.remove_parts(fe.svg, set(fe.drop))
+                stem = f"{fe.face}_edited"
+                (rd / "views" / f"{stem}.svg").write_text(svg)
+                (rd / "views" / f"{stem}_source.svg").write_text(fe.svg)
+                (rd / "views" / f"{stem}.png").write_bytes(silhouette.render_png(svg, long_side=768))
+                sil = silhouette.extract(svg, view, name_rule=False)
+                if sil.mask.size <= 4 or not sil.mask.any():
+                    raise ValueError(f"the {fe.face} face's drawing has nothing left to build from")
+                sil.dropped = removed  # the user's removals: a removed rim oval squares the rim
+                per_face.append(_flip(sil, FACES[fe.face][1]))
+                result["faces"][fe.face] = {"view": view, "source": fe.source, "drop": fe.drop,
+                                            "source_svg": f"views/{stem}_source.svg", "removed": removed}
+                r.status("draw", f"{view} view from the {fe.face} face"
+                         + (f", without {', '.join(removed)}" if removed else ""))
+            sil = _combine(view, per_face)
+            Image.fromarray(sil.mask).save(rd / "masks" / f"{view}_edited.png")
             gates = dict(sil.gates)
             gates["G6_aspect"] = _aspect_gate(spec, view, sil)
             sils[view] = sil
-            result["views"][view] = {"svg": f"views/{stem}.svg", "png": f"views/{stem}.png",
-                                     "prompt": f"your edit on the {fe.face} face", "gates": gates,
-                                     "from_image": False, "face": fe.face}
-            result["faces"][fe.face] = {"view": view, "source": fe.source, "drop": fe.drop,
-                                        "source_svg": f"views/{stem}_source.svg", "removed": removed}
-            r.status("draw", f"{view} view from the {fe.face} face" + (f", without {', '.join(removed)}" if removed else ""))
+            first = group[0].face
+            names = " and ".join(fe.face for fe in group)
+            result["views"][view] = {"svg": f"views/{first}_edited.svg", "png": f"views/{first}_edited.png",
+                                     "prompt": f"your edit on the {names} face{'s' if len(group) > 1 else ''}",
+                                     "gates": gates, "from_image": False, "face": names}
+            if len(group) > 1:
+                r.status("draw", f"{view} view: the {names} faces combined (what both show)")
 
         best_effort: list[str] = []
         solid, notes, volume = _volume(r, spec, sils, best_effort)

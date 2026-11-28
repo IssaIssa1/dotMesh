@@ -297,7 +297,7 @@ def test_rebuild_from_the_view_cube(tmp_path, monkeypatch):
     assert not any("front view mirrored" in n for n in res["notes"])  # the back face already flipped it
     assert res["mesh"]["watertight"] and res["mesh"]["bodies"] == 1
 
-    with pytest.raises(ValueError, match="both give the front view"):
-        pipeline.faces_by_view(spec, faces + [pipeline.FaceEdit("front", back)])
+    both = pipeline.faces_by_view(spec, faces + [pipeline.FaceEdit("front", back)])
+    assert [fe.face for fe in both["front"]] == ["back", "front"]  # opposite faces combine
     with pytest.raises(ValueError, match="needs a drawing on the top"):
         pipeline.faces_by_view(spec, faces[:1])

@@ -17,7 +17,10 @@ from pydantic import BaseModel, Field, model_validator
 
 from .config import ROOT, get_settings
 from .espresso import reference_image
-from .pipeline import FACE_OF_VIEW, FaceEdit, NeedsInput, faces_by_view, new_run_dir, rebuild, run
+from .espresso import prompts as esp_prompts
+from .espresso.client import EspressoClient, EspressoError, KeyExpired
+from .llm.views import ViewGenerator
+from .pipeline import FACE_OF_VIEW, FACES, FaceEdit, NeedsInput, faces_by_view, new_run_dir, rebuild, run
 from .spec import ShapeSpec
 from .vision import silhouette
 
@@ -224,6 +227,8 @@ async def run_drawings(run_id: str):
     for view, cands in (rres.get("candidates") or {}).items():
         for c in cands:
             add(root, c["svg"], view, f"{view} · {c.get('label') or 'wording ' + str(c['index'] + 1)}")
+    for g in _jsonl(d / "faces_generated.jsonl"):  # faces generated in the editor
+        add(run_id, g["svg"], g["view"], g["label"])
     faces: dict[str, str] = {}
     if res.get("faces"):
         for face, info in res["faces"].items():
@@ -237,9 +242,61 @@ async def run_drawings(run_id: str):
         pictures.append({"label": "your photo", "url": f"/runs/{assets}/{res['reference_image']}"})
     for v, rel in (res.get("generated_views") or {}).items():
         pictures.append({"label": f"generated {v} view", "url": f"/runs/{assets}/{rel}"})
+    for g in _jsonl(d / "faces_generated.jsonl"):
+        pictures.append({"label": g["label"], "url": f"/runs/{run_id}/{g['picture']}"})
     spec = res.get("spec") or {}
     return {"run": run_id, "symmetry": spec.get("symmetry"), "appendage": spec.get("appendage"),
             "drawings": items, "faces": faces, "pictures": pictures}
+
+
+class FaceGenRequest(BaseModel):
+    face: str
+    note: str = Field(default="", max_length=300)  # extra words for the image model
+
+
+@app.post("/api/runs/{run_id}/generate-face")
+async def generate_face(run_id: str, req: FaceGenRequest):
+    """One face of the view cube, drawn new: Gemini's image model draws the object from that
+    side (from the run's photo when it has one, else from the spec's words), then Espresso
+    traces the picture into an SVG. The drawing is added to the run's drawings."""
+    d = _run_dir(run_id)
+    if req.face not in FACES:
+        raise HTTPException(400, f"unknown face {req.face!r}")
+    if not (d / "spec.json").exists():
+        raise HTTPException(400, "that run has no spec")
+    spec = ShapeSpec(**json.loads((d / "spec.json").read_text()))
+    res = _result(d)
+    photo = None
+    if res.get("reference_image"):
+        p = settings.runs_dir / (res.get("assets_from") or run_id) / res["reference_image"]
+        if p.exists():
+            photo = reference_image.load(p.read_bytes())
+    n = 1 + len(_jsonl(d / "faces_generated.jsonl"))
+    name = f"{req.face}_{n}"
+    try:
+        img = await ViewGenerator(settings).generate(photo, spec, req.face, out_dir=d / "generated",
+                                                     name=name, note=req.note)
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(502, f"Gemini could not draw the {req.face} face: {str(e)[:300]}") from e
+    try:
+        drawing = await EspressoClient.shared(settings).draw(
+            esp_prompts.image_prompt(spec), image=img, run_dir=d, tag=f"{req.face} face · generated")
+    except KeyExpired as e:
+        raise HTTPException(401, "Espresso key expired: update ESPRESSO_API_KEY in .env") from e
+    except EspressoError as e:
+        raise HTTPException(502, f"Espresso could not trace the {req.face} face: {e.message[:300]}") from e
+    rel = f"views/gen_{name}.svg"
+    (d / "views").mkdir(exist_ok=True)
+    (d / rel).write_text(drawing.svg)
+    rec = {"face": req.face, "view": FACES[req.face][0], "svg": rel, "picture": f"generated/{name}.jpg",
+           "label": f"generated {req.face} face" + (f" ({req.note.strip()[:40]})" if req.note.strip() else ""),
+           "note": req.note}
+    with open(d / "faces_generated.jsonl", "a") as f:
+        f.write(json.dumps(rec) + "\n")
+    parts = silhouette.list_parts(drawing.svg)
+    return {"src": f"{run_id}/{rel}", "url": f"/runs/{run_id}/{rel}", "view": rec["view"], "label": rec["label"],
+            "parts": parts, "drop": [p["id"] for p in parts if p["dropped"]],
+            "picture": {"label": rec["label"], "url": f"/runs/{run_id}/{rec['picture']}"}}
 
 
 class FaceIn(BaseModel):

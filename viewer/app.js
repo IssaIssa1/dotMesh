@@ -497,8 +497,9 @@ cubeScene.add(new THREE.LineSegments(new THREE.EdgesGeometry(cube.geometry), new
 const FACE_DIR = { front: [0.55, 0.5, 1], back: [-0.55, 0.5, -1], right: [1, 0.5, -0.55], left: [-1, 0.5, 0.55],
                    top: [0.35, 1, 0.75], bottom: [0.35, -1, 0.75] };
 let cubeAim = null;
+const CUBE_DIST = cubeCam.position.length();
 function aimCube(face) {
-  cubeAim = new THREE.Vector3(...FACE_DIR[face]).normalize().multiplyScalar(cubeCam.position.length());
+  cubeAim = new THREE.Vector3(...FACE_DIR[face]).normalize().multiplyScalar(CUBE_DIST);
 }
 
 function sizeCube() {
@@ -616,9 +617,13 @@ function renderEditor() {
   $("faceinfo").innerHTML = `<div><b>${ed.selFace}</b> face → the ${FACE_VIEW[ed.selFace]} view` +
     (["back", "left", "bottom"].includes(ed.selFace) ? ` (mirrored onto it)` : "") + `</div>` +
     `<div>${d ? `Drawing: <b>${esc(d.label)}</b>${d.edited ? " (source edited)" : ""}` : "No drawing on this face."}</div>` +
-    `<div class="links">${d ? `<button data-act="clear">Clear this face</button>` : ""}` +
-    (ed.faces[OPP[ed.selFace]] ? `<button data-act="swap">Move the ${OPP[ed.selFace]} face's drawing here</button>` : "") + `</div>` +
-    `<div style="margin-top:8px">Drag the cube to turn it; click a face to pick it. Back, left and bottom are mirrored onto front, right and top.</div>`;
+    `<div class="links">${d ? `<button data-act="clear">Clear this face</button><button data-act="all">Copy to every face</button>` : ""}` +
+    (ed.faces[OPP[ed.selFace]] && ed.faces[OPP[ed.selFace]] !== ed.faces[ed.selFace]
+      ? `<button data-act="copyopp">Copy the ${OPP[ed.selFace]} face's drawing here</button>` : "") + `</div>` +
+    `<div class="gen"><input id="genNote" placeholder="optional note for Gemini, e.g. show all three legs" value="${esc(ed.note || "")}">` +
+    `<button data-act="gen"${ed.genBusy ? " disabled" : ""}>${ed.genBusy ? `Generating the ${esc(ed.genBusy)} face…` : `Generate the ${ed.selFace} face with Gemini`}</button></div>` +
+    `<div style="margin-top:8px">Drag the cube to turn it; click a face to pick it. Back, left and bottom are mirrored onto front, right and top. ` +
+    `A face and its opposite can both have a drawing: the solid keeps only what both show. The same drawing can sit on any number of faces.</div>`;
   $("selFaceName").textContent = ed.selFace;
   $("drawings").innerHTML = ed.drawings.map((x) => {
     const on = Object.entries(ed.faces).filter(([, s]) => s === x.src).map(([f]) => f);
@@ -666,17 +671,44 @@ $("facebar").onclick = (e) => {
   const f = e.target.closest("button[data-face]")?.dataset.face;
   if (f) { ed.selFace = f; if (ed.faces[f]) ed.sel = ed.faces[f]; aimCube(f); renderEditor(); }
 };
+$("faceinfo").addEventListener("input", (e) => { if (e.target.id === "genNote") ed.note = e.target.value; });
 $("faceinfo").onclick = (e) => {
   const act = e.target.closest("button[data-act]")?.dataset.act;
   if (act === "clear") delete ed.faces[ed.selFace];
-  if (act === "swap") { ed.faces[ed.selFace] = ed.faces[OPP[ed.selFace]]; delete ed.faces[OPP[ed.selFace]]; }
+  if (act === "copyopp") ed.faces[ed.selFace] = ed.faces[OPP[ed.selFace]];
+  if (act === "all") for (const f of FACES) ed.faces[f] = ed.faces[ed.selFace];
+  if (act === "gen") { generateFace(ed.selFace); return; }
   if (act) renderEditor();
 };
+
+// Gemini draws the object from one side, Espresso traces it; the drawing goes on that face
+async function generateFace(face) {
+  if (ed.genBusy) return;
+  ed.genBusy = face;
+  edMsg(`Gemini is drawing the ${face} face, then F13 traces it into an SVG (about a minute)…`);
+  renderEditor();
+  try {
+    const r = await fetch(`/api/runs/${ed.run}/generate-face`, { method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ face, note: ed.note || "" }) });
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) { edMsg(esc(typeof j.detail === "string" ? j.detail : r.statusText), true); return; }
+    const text = await (await fetch(j.url)).text();
+    ed.drawings.push({ ...j, text, original: text, drop: new Set(j.drop), rev: 0, edited: false });
+    ed.faces[face] = j.src;
+    if (ed.selFace === face) ed.sel = j.src;
+    if (j.picture) $("edpics").insertAdjacentHTML("beforeend", `<figure><img src="${j.picture.url}" alt=""><figcaption>${esc(j.picture.label)}</figcaption></figure>`);
+    edMsg(`New ${face} face drawn and traced: it is on the ${face} face now. Remove parts below if needed, then rebuild.`);
+  } catch (err) {
+    edMsg(esc(String(err)), true);
+  } finally {
+    ed.genBusy = null;
+    renderEditor();
+  }
+}
 $("drawings").onclick = (e) => {
   const src = e.target.closest(".dcard")?.dataset.src;
   if (!src) return;
-  ed.faces[ed.selFace] = src;
-  delete ed.faces[OPP[ed.selFace]]; // a face and its opposite give the same view: one of them
+  ed.faces[ed.selFace] = src; // any drawing on any face, as many faces as wanted
   ed.sel = src;
   renderEditor();
 };
@@ -760,7 +792,8 @@ function tick(now) {
   renderer.render(scene, camera);
   if (document.body.classList.contains("editing")) {
     if (cubeAim) {  // glide toward the picked face; a drag takes over
-      cubeCam.position.lerp(cubeAim, 0.12);
+      // lerp cuts through the sphere; put the camera back on it so it never ends up inside the cube
+      cubeCam.position.lerp(cubeAim, 0.12).setLength(CUBE_DIST);
       if (cubeCam.position.distanceTo(cubeAim) < 0.01) cubeAim = null;
     }
     cubeControls.update();
