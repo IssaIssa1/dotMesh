@@ -20,6 +20,7 @@ from .espresso.client import EspressoClient, EspressoError, ImageRejected, KeyEx
 from .espresso.reference_image import ReferenceImage
 from .geometry import export, hull, profile, slicing, solids
 from .llm.gemini import get_llm
+from .llm.views import ViewGenerator
 from .spec import Question, ShapeSpec, default_layer_height
 from .vision import silhouette
 
@@ -88,20 +89,22 @@ def _aspect_gate(spec: ShapeSpec, view: str, sil: silhouette.Silhouette) -> dict
 
 
 async def _try_view(run: Run, esp: EspressoClient, llm, spec: ShapeSpec, view: str,
-                    window: int = 2, image: ReferenceImage | None = None) -> tuple[Candidate | None, list[Candidate]]:
+                    window: int = 2, image: ReferenceImage | None = None,
+                    image_label: str = "the photo") -> tuple[Candidate | None, list[Candidate]]:
     """Draw candidates `window` at a time and accept the first that passes every gate.
     Drawings take 10 s to minutes, so waiting on one at a time is the slow path.
 
-    The user's reference image goes first, but only for the view it shows straight on:
-    Espresso draws a picture from its own viewpoint whatever the words ask. The wordings
-    stay behind it, so a photo drawing that fails a gate falls back to words."""
+    `image` is a picture that shows this view straight on (a view generated from the user's
+    photo, or the photo itself); it goes first, since Espresso draws a picture from its own
+    viewpoint whatever the words ask. The wordings stay behind it, so a traced drawing that
+    fails a gate falls back to words."""
     tried: list[Candidate] = []
     words = esp_prompts.wordings(spec, view)
     # (prompt, image, label for messages, tag for the call log)
     sources: list[tuple[str, ReferenceImage | None, str, str]] = [
         (w, None, f"wording {n + 1}", f"{view} · wording {n + 1}") for n, w in enumerate(words)]
-    if image is not None and spec.reference_view == view:
-        sources.insert(0, (esp_prompts.image_prompt(spec), image, "the photo", f"{view} · from your photo"))
+    if image is not None:
+        sources.insert(0, (esp_prompts.image_prompt(spec), image, image_label, f"{view} · from {image_label}"))
     pending: dict[asyncio.Task, int] = {}
     nxt = 0
 
@@ -109,7 +112,7 @@ async def _try_view(run: Run, esp: EspressoClient, llm, spec: ShapeSpec, view: s
         nonlocal nxt
         while nxt < len(sources) and len(pending) < window:
             prompt, img, label, tag = sources[nxt]
-            run.status("draw", f"{view} view: drawing from your photo" if img else
+            run.status("draw", f"{view} view: tracing {label}" if img else
                        f"{view} view: drawing {label} of {len(words)}", view=view)
             pending[asyncio.create_task(esp.draw(prompt, image=img, run_dir=run.dir, tag=tag))] = nxt
             nxt += 1
@@ -246,10 +249,6 @@ async def run(description: str, *, spec: ShapeSpec | None = None, height_mm: flo
         if not description:  # photo only: name the run after what the planner saw
             description = r.description = result["description"] = spec.object_phrase
         r.status("plan", f"{spec.symmetry}: {spec.object_phrase}")
-        if image is not None:
-            r.status("plan", f"your photo shows the {spec.reference_view} view: that view is drawn from it first"
-                     if spec.reference_view else
-                     "your photo is not a straight-on view of a needed side: it shapes the plan, the views are drawn from words")
 
         if spec.symmetry not in SUPPORTED:
             raise NotImplementedError(
@@ -269,7 +268,30 @@ async def run(description: str, *, spec: ShapeSpec | None = None, height_mm: flo
             except EspressoError:
                 return None
 
-        outcomes = await asyncio.gather(*(_try_view(r, esp, llm, spec, v, image=image) for v in spec.views))
+        # 3a. with a photo: generate a straight-on picture of the object for every needed view
+        generated: dict[str, ReferenceImage] = {}
+        if image is not None:
+            r.status("generate", f"generating the {', '.join(spec.views)} views from your photo")
+            gen = ViewGenerator(settings)
+            got = await asyncio.gather(*(gen.generate(image, spec, v, out_dir=rd / "generated")
+                                         for v in spec.views), return_exceptions=True)
+            for v, g in zip(spec.views, got):
+                if isinstance(g, Exception):
+                    r.status("generate", f"{v} view: generation failed ({str(g)[:160]})")
+                else:
+                    generated[v] = g
+            result["generated_views"] = {v: f"generated/{v}.jpg" for v in generated}
+
+        def traced(v: str) -> tuple[ReferenceImage | None, str]:
+            if v in generated:
+                return generated[v], "the generated view"
+            if image is not None and spec.reference_view == v:
+                return image, "the photo"
+            return None, ""
+
+        outcomes = await asyncio.gather(*(
+            _try_view(r, esp, llm, spec, v, image=traced(v)[0], image_label=traced(v)[1] or "the photo")
+            for v in spec.views))
         # started only now so it never takes a request slot from a view; never blocks the solid
         ref_task = asyncio.create_task(reference())
         accepted: dict[str, Candidate] = {}
@@ -399,8 +421,10 @@ def _write_report(rd: Path, res: dict) -> None:
     ]
     if res.get("reference_image"):
         traced = [v for v, info in res["views"].items() if info.get("from_image")]
+        gen = res.get("generated_views") or {}
         lines.append(f"- Reference photo: [{res['reference_image']}]({res['reference_image']}), "
-                     + (f"traced for the {traced[0]} view" if traced else "used for the plan only"))
+                     + (f"generated views: {', '.join(f'[{v}]({p})' for v, p in gen.items())}; " if gen else "")
+                     + (f"traced for the {', '.join(traced)} view(s)" if traced else "used for the plan only"))
     lines += ["", "## Accepted views", ""]
     for v, info in res["views"].items():
         src = " (drawn from the reference photo)" if info.get("from_image") else ""

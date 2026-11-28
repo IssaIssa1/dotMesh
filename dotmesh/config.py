@@ -30,6 +30,7 @@ class Settings:
     gemini_planner_model: str
     gemini_judge_model: str
     gemini_critic_model: str
+    gemini_image_model: str
 
     runs_dir: Path
 
@@ -52,5 +53,6 @@ def get_settings() -> Settings:
         gemini_planner_model=_get("GEMINI_PLANNER_MODEL", "gemini-3.1-pro-preview"),
         gemini_judge_model=_get("GEMINI_JUDGE_MODEL", "gemini-3.8-flash"),
         gemini_critic_model=_get("GEMINI_CRITIC_MODEL", "gemini-3.1-pro-preview"),
+        gemini_image_model=_get("GEMINI_IMAGE_MODEL", "gemini-nano-banana-2.1"),
         runs_dir=path("RUNS_DIR", "runs"),
     )
