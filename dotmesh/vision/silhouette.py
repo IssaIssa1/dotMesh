@@ -199,19 +199,20 @@ def extract(svg: str, view: str = "front") -> Silhouette:
     return Silhouette(crop, m, (x0, y0, x1, y1), (x1 - x0) / (y1 - y0), kept, dropped, gates)
 
 
-def mirror_iou(mask: np.ndarray) -> tuple[float, float]:
-    """Best left-right mirror IoU of a cropped mask and the axis column (in px) that gives it.
-    Searched on a copy downsampled to about 256 px wide; the axis is scaled back."""
+def mirror_iou(mask: np.ndarray, span: float = 0.1) -> tuple[float, float]:
+    """Best left-right mirror IoU of a cropped mask and the axis column (in px) that gives it,
+    the axis searched within ±span of the width around the centre. Searched on a copy
+    downsampled to about 256 px wide; the axis is scaled back."""
     f = max(1, mask.shape[1] // 256)
     if f > 1:
         hh, ww = (mask.shape[0] // f) * f, (mask.shape[1] // f) * f
         small = mask[:hh, :ww].reshape(hh // f, f, ww // f, f).mean(axis=(1, 3)) > 0.5
-        iou, axis = mirror_iou(small)
+        iou, axis = mirror_iou(small, span)
         return iou, (axis + 0.5) * f - 0.5
     h, w = mask.shape
     best = (0.0, w / 2)
     cols = np.arange(w)
-    for c2 in range(int(0.8 * w), int(1.2 * w) + 1):  # axis at c2/2, searched ±10 % around centre
+    for c2 in range(int((1 - 2 * span) * w), int((1 + 2 * span) * w) + 1):  # axis at c2/2
         src = c2 - 1 - cols  # mirrored column index
         valid = (src >= 0) & (src < w)
         mirrored = np.zeros_like(mask)

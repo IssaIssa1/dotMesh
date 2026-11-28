@@ -14,6 +14,7 @@ import openai
 from aiolimiter import AsyncLimiter
 
 from ..config import Settings
+from .reference_image import ReferenceImage
 
 
 class EspressoError(Exception):
@@ -28,6 +29,11 @@ class UnsupportedRequest(EspressoError):
 
 class KeyExpired(EspressoError):
     """401: key missing, wrong or past its 48 h. Stop and ask for a new one."""
+
+
+class ImageRejected(EspressoError):
+    """400 on a request carrying a reference image: the picture can't be used. Draw from
+    words instead."""
 
 
 @dataclass
@@ -68,14 +74,20 @@ class EspressoClient:
         return cls._shared
 
     @staticmethod
-    def cache_key(prompt: str, photo: bool, labels: bool) -> str:
-        body = json.dumps({"p": prompt, "photo": photo, "labels": labels}, sort_keys=True)
-        return hashlib.sha256(body.encode()).hexdigest()[:20]
+    def cache_key(prompt: str, photo: bool, labels: bool, image_sha: str | None = None) -> str:
+        key = {"p": prompt, "photo": photo, "labels": labels}
+        if image_sha:  # only when present, so text-only keys match the existing cache
+            key["img"] = image_sha
+        return hashlib.sha256(json.dumps(key, sort_keys=True).encode()).hexdigest()[:20]
 
-    async def draw(self, prompt: str, *, photo: bool = False, labels: bool = False,
-                   run_dir: Path | None = None, tag: str = "") -> Drawing:
-        key = self.cache_key(prompt, photo, labels)
-        body = {"model": self._s.espresso_model, "messages": [{"role": "user", "content": prompt}],
+    async def draw(self, prompt: str, *, image: ReferenceImage | None = None, photo: bool = False,
+                   labels: bool = False, run_dir: Path | None = None, tag: str = "") -> Drawing:
+        """With `image`, the drawing is always of that picture, from the picture's own
+        viewpoint: view words in `prompt` are ignored (probe, 2026-11-28), and the words only
+        name the thing for the labels."""
+        key = self.cache_key(prompt, photo, labels, image.sha if image else None)
+        body = {"model": self._s.espresso_model,
+                "messages": [{"role": "user", "content": _content(prompt, image, redact=True)}],
                 "labels": labels, "photo": photo}
         trace = CallTrace(run_dir, prompt, tag, body, key)
         svg_p, png_p, json_p = (self._cache / f"{key}.{ext}" for ext in ("svg", "png", "json"))
@@ -95,7 +107,7 @@ class EspressoClient:
                     trace.sent()
                     resp = await self._client.chat.completions.create(
                         model=self._s.espresso_model,
-                        messages=[{"role": "user", "content": prompt}],
+                        messages=[{"role": "user", "content": _content(prompt, image)}],
                         extra_body={"labels": labels, "photo": photo},
                     )
                 break
@@ -118,6 +130,8 @@ class EspressoClient:
                     raise KeyExpired(status, code, "Espresso key expired or invalid; get a new one") from e
                 if status == 422:
                     raise UnsupportedRequest(status, code, str(e)) from e
+                if status == 400 and image is not None:
+                    raise ImageRejected(status, code, str(e)) from e
                 raise EspressoError(status, code, str(e)) from e
             except asyncio.CancelledError:
                 # the pipeline stops other wordings once one passes; record it so the call
@@ -147,6 +161,16 @@ class EspressoClient:
             png_p.write_bytes(photo_png)
         trace.end(200, source="espresso", svg=svg, photo=photo_png, response=response)
         return Drawing(prompt, svg, photo_png, False, trace.secs, key, trace.id)
+
+
+def _content(prompt: str, image: ReferenceImage | None, redact: bool = False) -> str | list[dict]:
+    """The user message: plain text, or text and one image part as OpenAI's clients send a
+    picture. `redact` swaps the base64 for a size note, for the call log."""
+    if image is None:
+        return prompt
+    url = image.note() if redact else image.data_url()
+    parts: list[dict] = [{"type": "text", "text": prompt}] if prompt else []
+    return parts + [{"type": "image_url", "image_url": {"url": url}}]
 
 
 def _safe_text(response) -> str:

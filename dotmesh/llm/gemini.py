@@ -8,6 +8,7 @@ from google.genai import types
 from pydantic import BaseModel, ValidationError
 
 from ..config import Settings
+from ..espresso.reference_image import ReferenceImage
 from ..spec import Question, ShapeSpec
 from . import prompts
 
@@ -47,11 +48,15 @@ class GeminiLLM:
         return resp.text or ""
 
     async def plan(self, description: str, constraints: str = "none",
-                   previous: ShapeSpec | None = None, critic: str = "none") -> ShapeSpec | Question:
+                   previous: ShapeSpec | None = None, critic: str = "none",
+                   image: ReferenceImage | None = None) -> ShapeSpec | Question:
         user = prompts.PLANNER_USER.format(
-            description=description, constraints=constraints or "none",
+            description=description or "(none: name the object from the photo)",
+            photo="attached (the user's own object)" if image else "none",
+            constraints=constraints or "none",
             previous=previous.model_dump_json() if previous else "none", critic=critic or "none")
-        contents: list = [user]
+        head: list = [types.Part.from_bytes(data=image.data, mime_type=image.mime)] if image else []
+        contents: list = head + [user]
         last_err = ""
         for _ in range(2):
             text = await self._generate(self._s.gemini_planner_model, prompts.PLANNER, contents)
@@ -62,12 +67,16 @@ class GeminiLLM:
                 return ShapeSpec(**data)
             except (ValueError, ValidationError) as e:
                 last_err = str(e)[:800]
-                contents = [user, text, f"That JSON was invalid: {last_err}. Return the corrected JSON only."]
+                contents = head + [user, text, f"That JSON was invalid: {last_err}. Return the corrected JSON only."]
         raise RuntimeError(f"planner returned invalid JSON twice: {last_err}")
 
-    async def judge(self, png: bytes, spec: ShapeSpec, view: str) -> Verdict:
+    async def judge(self, png: bytes, spec: ShapeSpec, view: str, from_image: bool = False) -> Verdict:
         ask = (f"Requested object: {spec.object_phrase}\nRequested view: {view}\n"
                f"Appendage: {spec.appendage or 'none'}")
+        if from_image and spec.appendage and view == "front":
+            # traced from the user's photo, which may show the appendage on the left; the
+            # hull mirrors a front view drawn facing the wrong way
+            ask += "\nThis drawing is traced from the user's photo: the appendage may stick out to the left or the right."
         text = await self._generate(self._s.gemini_judge_model, prompts.JUDGE,
                                     [types.Part.from_bytes(data=png, mime_type="image/png"), ask])
         try:
