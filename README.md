@@ -23,7 +23,7 @@ Command line, without the web app:
 In the web app, drop, paste or pick up to three photos under the description, and say which
 side each shows (or leave it to the planner).
 
-Each run writes `runs/<id>/`: `spec.json` (the plan; the built size is in `result.json`),
+Each run writes `runs/<id>/`: `spec.json` and `plan.json` (the plan; the built size is in `result.json`),
 the drawings in `views/`, `masks/`, `mesh.stl`, `mesh.glb`, `slices/` (one SVG per layer plus
 `manifest.json`), `report.md`, `calls.jsonl` (Espresso) and `llm.jsonl` (Gemini, with times),
 plus `reference_image.jpg` (`_2`, `_3`) for each photo.
@@ -56,6 +56,38 @@ for a missing view says which photos would let it through.
 
 Round things photograph best: a level, side-on photo of a vase or bottle is its whole shape.
 Use one object on a plain background.
+
+## Gemini route (comparison)
+
+F13's views do not always agree with each other (a long object's front comes back as its
+side; the top grows a cable the photo does not have), and the visual hull takes them at
+their word. The Gemini route builds the same object a second way, to compare against:
+
+- **Input**: tick the pictures Gemini may see: your photo, F13's accepted front, side and
+  top drawings, F13's labelled drawing of the photo. Nothing ticked means words only.
+  Every variant starts from the planner's spec (`plan.json`, saved before the drawings set
+  W and D), so a variant without F13 pictures gets nothing from F13.
+- **Output**: Gemini returns 8 to 40 horizontal cross-sections (superellipses, or polygons
+  for outlines like gear teeth). Matching superellipses of neighbouring sections are lofted
+  as the convex hull of their two outlines, anything else is extruded straight up, and the
+  pieces are unioned (`geometry/sections.py`): always watertight, scaled to the planned H.
+- **Compare**: each variant lands in `runs/<id>/variants/<variant>/` with its own mesh,
+  slices, `sections.json`, Gemini's raw reply and `variant.json` (size, volume, time, and
+  volume IoU with the F13 solid, best of four turns since which end is the front is a guess).
+  The viewer's "Compare routes" table lists them; click a row to see its layers, or press
+  Compare for all solids side by side.
+
+In the web app, "Also run on Generate" adds a variant to every new run, and "Run on this
+object" adds one to the open run with the ticked pictures: same F13 drawings, different
+inputs, so the effect of each picture shows. From the command line:
+
+```sh
+.venv/bin/python -m dotmesh --image mouse.jpg --gemini photo,front,side,top
+.venv/bin/python -m dotmesh --reslice runs/<id> --gemini photo          # one more variant
+```
+
+The model is `GEMINI_SLICER_MODEL` (default: the planner's). A variant takes 2 to 3 minutes
+with `gemini-3.1-pro-preview` and never holds up or changes the F13 result.
 
 Tests: `.venv/bin/python -m pytest -q tests`
 
@@ -102,6 +134,18 @@ Tests: `.venv/bin/python -m pytest -q tests`
    as specified; for hull objects, cavity parts narrower than two walls are left solid, so a
    handle stays solid, and a cavity piece that would be sealed inside stays solid when the
    spec has an open end.
+
+   Objects on legs around a vertical axis (a three-legged stool, a round table) are
+   **radial**, built from the front view alone. A visual hull cannot make them: front and
+   side show the legs in different places, and the prisms cross into a leg at every
+   pairing (a three-legged stool came out with six). The symmetrised front view is read
+   row by row: a run across the axis is body, scaled from the top's outline (round, or a
+   rounded polygon with a leg under each corner); the outermost run off the axis gives
+   every leg's distance from the axis and its radius at that height. Legs stand at
+   90° + 360° k / n from +X, so an odd count has one at the back. Each body stretch and
+   each leg is lofted through its sections. Espresso draws stools from a little above even
+   when asked for eye level, so a top that closes to a point over a full-width shoulder is
+   cut flat at the shoulder, and rounded leg tips are squared into flat feet.
 6. **Slices**: cut from the final solid, so slices and mesh always agree. 1 SVG unit = 1 mm.
 
 ## Status
@@ -110,6 +154,7 @@ Tests: `.venv/bin/python -m pytest -q tests`
 | --- | --- | --- |
 | Axisymmetric (vase, pawn, bottle) | front | working |
 | Prismatic (gear, cookie cutter, coaster) | top | working |
+| Radial (three-legged stool, round table, tripod) | front | working (legs read from the front view) |
 | Mirror (mug with handle, chair) | front, side, top; front, top with an appendage | working (visual hull) |
 | Free (animal, sculpture) | front, side, top | working (visual hull, as drawn; boxy on curvy shapes) |
 

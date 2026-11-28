@@ -16,6 +16,7 @@ from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, model_validator
 
+from . import gemini_route
 from .config import ROOT, get_settings
 from .espresso import reference_image
 from .pipeline import NeedsInput, new_run_dir, run
@@ -39,12 +40,25 @@ class GenerateRequest(BaseModel):
     image: str | None = Field(default=None, max_length=36_000_000)
     # or several: one per side Espresso cannot draw well (front, side, top)
     images: list[PhotoIn] = Field(default=[], max_length=3)
+    # also build it the Gemini way from these pictures (see gemini_route.py); None: don't
+    gemini_inputs: list[str] | None = None
 
     @model_validator(mode="after")
     def _something_to_draw(self) -> "GenerateRequest":
         self.description = self.description.strip()
         if len(self.description) < 2 and not self.image and not self.images:
             raise ValueError("describe the object or attach a photo of it")
+        if self.gemini_inputs is not None:
+            self.gemini_inputs = gemini_route.ordered(self.gemini_inputs)
+        return self
+
+
+class GeminiRequest(BaseModel):
+    inputs: list[str] = []
+
+    @model_validator(mode="after")
+    def _known(self) -> "GeminiRequest":
+        self.inputs = gemini_route.ordered(self.inputs)
         return self
 
 
@@ -86,7 +100,7 @@ async def generate(req: GenerateRequest):
     async def job():
         try:
             await run(req.description, height_mm=req.height_mm, layer_mm=req.layer_mm, run_dir=rd,
-                      images=images, image_views=views)
+                      images=images, image_views=views, gemini_inputs=req.gemini_inputs)
         except NeedsInput:
             pass  # status.json already holds the question
         except Exception:  # noqa: BLE001 - status.json already holds the error
@@ -208,14 +222,45 @@ async def run_calls(run_id: str):
     }
 
 
-@app.get("/api/runs/{run_id}/slices.zip")
-async def slices_zip(run_id: str):
+@app.get("/api/runs/{run_id}/gemini")
+async def gemini_variants(run_id: str):
+    """The run's Gemini variants (variants/*/variant.json), oldest first."""
+    return gemini_route.list_variants(_run_dir(run_id))
+
+
+@app.post("/api/runs/{run_id}/gemini")
+async def gemini_variant(run_id: str, req: GeminiRequest):
+    """Build the run's object the Gemini way from the chosen pictures, next to its F13 solid."""
     d = _run_dir(run_id)
+    res = json.loads((d / "result.json").read_text()) if (d / "result.json").exists() else {}
+    if res.get("status") not in ("ok", "best_effort"):
+        raise HTTPException(409, "this run has no finished F13 solid to compare with")
+    vid = gemini_route.new_variant_id(req.inputs)
+    if (d / "variants" / vid).exists():
+        raise HTTPException(409, "the same variant was started this second; try again")
+    _tasks[f"{run_id}/{vid}"] = asyncio.create_task(gemini_route.run_variant(d, req.inputs, variant_id=vid))
+    return {"id": vid}
+
+
+def _variant_dir(d: Path, variant: str) -> Path:
+    v = (d / "variants" / variant).resolve()
+    if v.parent != (d / "variants").resolve() or not (v / "variant.json").exists():
+        raise HTTPException(404, "no such variant")
+    return v
+
+
+@app.get("/api/runs/{run_id}/slices.zip")
+async def slices_zip(run_id: str, variant: str | None = None):
+    """The run's slices, mesh and spec; with ?variant=<id>, a Gemini variant's instead."""
+    d = _run_dir(run_id)
+    if variant:
+        run_id = f"{run_id}-gemini-{variant}"
+        d = _variant_dir(d, variant)
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
         for f in sorted((d / "slices").glob("*")):
             z.write(f, f"slices/{f.name}")
-        for name in ("mesh.stl", "spec.json", "report.md"):
+        for name in ("mesh.stl", "spec.json", "report.md", "sections.json", "variant.json"):
             if (d / name).exists():
                 z.write(d / name, name)
     buf.seek(0)

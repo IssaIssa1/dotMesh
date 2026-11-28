@@ -11,6 +11,7 @@ from pydantic import BaseModel, ValidationError
 
 from ..config import Settings
 from ..espresso.reference_image import ReferenceImage
+from ..geometry.sections import SectionStack
 from ..spec import Question, ShapeSpec
 from . import prompts
 
@@ -118,6 +119,34 @@ class GeminiLLM:
                            problems=[str(p) for p in d.get("problems", [])], reason=str(d.get("reason", "")))
         except ValueError:
             return Verdict(passed=False, reason=f"judge reply was not JSON: {text[:200]}")
+
+
+    async def sections(self, spec: ShapeSpec, pictures: list[tuple[str, bytes, str]],
+                       description: str = "") -> tuple[SectionStack, str]:
+        """The Gemini route: the object as horizontal cross-sections, from the pictures given
+        (label, bytes, mime), each introduced by its label. Returns the stack and the raw reply."""
+        b = spec.bbox_mm
+        it = spec.interior
+        user = prompts.SLICER_USER.format(
+            object_phrase=spec.object_phrase, description=description or "(none)", H=round(b.H, 2),
+            W=round(b.W, 2), D=round(b.D, 2), symmetry=spec.symmetry,
+            mirror=f" (mirror plane {'X' if spec.mirror_axis == 'x' else 'Y'} = 0)" if spec.mirror_axis else "",
+            interior=it.type if it.type == "solid" else
+            f"hollow, wall {it.wall_mm} mm, open top {it.open_top}, open bottom {it.open_bottom}",
+            pictures=", ".join(label for label, _, _ in pictures) or "none")
+        contents: list = []
+        for label, data, mime in pictures:
+            contents += [f"Picture: {label}", types.Part.from_bytes(data=data, mime_type=mime)]
+        contents.append(user)
+        last_err, text = "", ""
+        for _ in range(2):
+            text = await self._generate(self._s.gemini_slicer_model, prompts.SLICER, contents)
+            try:
+                return SectionStack(**_json(text)), text
+            except (ValueError, ValidationError) as e:
+                last_err = str(e)[:800]
+                contents = contents + [text, f"That JSON was invalid: {last_err}. Return the corrected JSON only."]
+        raise RuntimeError(f"Gemini returned invalid sections twice: {last_err}")
 
 
 def get_llm(settings: Settings) -> GeminiLLM:

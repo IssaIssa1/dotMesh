@@ -14,16 +14,17 @@ from typing import Callable
 
 from PIL import Image
 
+from . import gemini_route
 from .config import Settings, get_settings
 from .espresso import prompts as esp_prompts
 from .espresso.client import EspressoClient, EspressoError, ImageRejected, KeyExpired, UnsupportedRequest
 from .espresso.reference_image import ReferenceImage
-from .geometry import export, hull, profile, slicing, solids
+from .geometry import export, hull, profile, radial, slicing, solids
 from .llm.gemini import get_llm
 from .spec import Question, ShapeSpec, default_layer_height
 from .vision import silhouette
 
-SUPPORTED = {"axisymmetric", "prismatic", "mirror", "free"}
+SUPPORTED = {"axisymmetric", "prismatic", "radial", "mirror", "free"}
 RIM_PART = re.compile(r"\b(opening|interior|inside|rim|mouth)\b", re.I)
 
 # A drawing is used only when it passes the hard gates, the visual check among them. The
@@ -218,6 +219,11 @@ async def _evaluate_inner(run: Run, llm, spec: ShapeSpec, view: str, i: int, pro
         if spec.symmetry == "axisymmetric" and view == "front":
             iou, _ = silhouette.mirror_iou(sil.mask)
             gates["G5_mirror"] = {"pass": iou >= 0.92, "iou": round(iou, 3)}
+        elif spec.symmetry == "radial" and view == "front":
+            # looser: legs drawn from a little above are not quite symmetric, and the view is
+            # symmetrised before the legs are read
+            iou, _ = silhouette.mirror_iou(sil.mask)
+            gates["G5_mirror"] = {"pass": iou >= 0.85, "iou": round(iou, 3)}
         elif (ia := hull.symmetric_image_axis(spec, view)) is not None:
             # looser than axisymmetric: these views are symmetrised before the hull anyway
             iou = hull.view_mirror_iou(sil.mask, ia)
@@ -284,6 +290,19 @@ def _volume(spec: ShapeSpec, accepted: dict[str, Candidate], rd: Path) -> tuple:
         notes.append(f"footprint {W:.1f} x {D:.1f} mm from the drawing's proportions")
         contours = profile.mask_contours_mm(c.sil.mask, W, D)
         solid = solids.extrude(contours, spec.bbox_mm.H, spec.interior)
+    elif spec.symmetry == "radial":
+        rb = radial.build(accepted["front"].sil.mask, spec)
+        spec.bbox_mm.W, spec.bbox_mm.D = rb.W, rb.D
+        Image.fromarray(rb.mask).save(rd / "masks" / "radial_front.png")
+        volume = {"method": "radial legs from the front view", "mirror_axis": None,
+                  "detail": f"{spec.radial_count} legs at {', '.join(f'{a:g}°' for a in rb.angles_deg)} "
+                            f"from +X, {spec.body_outline} top",
+                  "mirror_iou": {"front": rb.mirror_iou}, "gates": rb.gates,
+                  "masks": {"front": "masks/radial_front.png"}}
+        if not rb.gates["G9_reprojection"]["pass"]:
+            best_effort.append(f"the solid matches only {rb.gates['G9_reprojection']['front']:.0%} of the "
+                               f"front view: the legs may not be {spec.radial_count} evenly spaced")
+        solid = rb.solid
     else:  # mirror and free: visual hull of the views
         rim_views = {v for v, c in accepted.items() if any(RIM_PART.search(n or "") for n in c.sil.dropped)}
         hb = hull.build({v: c.sil.mask for v, c in accepted.items()}, spec, rim_views)
@@ -311,15 +330,22 @@ async def run(description: str, *, spec: ShapeSpec | None = None, height_mm: flo
               layer_mm: float | None = None, run_dir: Path | None = None,
               emit: Callable[[str, str], None] | None = None,
               image: ReferenceImage | None = None, images: list[ReferenceImage] | None = None,
-              image_views: list[str | None] | None = None, reference: bool = True) -> dict:
+              image_views: list[str | None] | None = None, reference: bool = True,
+              gemini_inputs: list[str] | None = None) -> dict:
     """`images` are reference photos of the user's own object (`image`: one photo): the
     planner sees them, each view a photo shows straight on is drawn from it first, and the
     viewer gets a labelled drawing of the first. `image_views`: the view the user says each
     photo shows (None: the planner decides). The description may then be empty.
-    `reference`: also draw a picture for the viewer (the command line has no use for it)."""
+    `reference`: also draw a picture for the viewer (the command line has no use for it).
+
+    `gemini_inputs` (a list, possibly empty) also builds the object the Gemini way once the
+    F13 solid is done, from those pictures (see gemini_route.py), for comparison."""
     images = list(images or ([image] if image is not None else []))
     image_views = list(image_views or [])[:len(images)]
     image_views += [None] * (len(images) - len(image_views))
+    if gemini_inputs is not None:
+        gemini_inputs = gemini_route.ordered(gemini_inputs)  # a typo fails before any call
+        reference = reference or "labelled" in gemini_inputs  # the route reads that picture
     settings = get_settings()
     rd = run_dir or new_run_dir(settings, description or "from photo")
     for sub in ("views", "masks"):
@@ -372,6 +398,8 @@ async def run(description: str, *, spec: ShapeSpec | None = None, height_mm: flo
         # spec.json is the plan and stays the plan; the built size goes in result.json
         (rd / "spec.json").write_text(spec.model_dump_json(indent=1))
         plan = spec.model_copy(deep=True)
+        # the same plan under the name the Gemini route reads it from
+        (rd / "plan.json").write_text(spec.model_dump_json(indent=1))
         result["spec"] = spec.model_dump()
         if not description:  # photo only: name the run after what the planner saw
             description = r.description = result["description"] = spec.object_phrase
@@ -494,6 +522,14 @@ async def run(description: str, *, spec: ShapeSpec | None = None, height_mm: flo
         _write_report(rd, result)
         r.status("done", f"{manifest['layer_count']} layers, {status}", done=True, result="result.json")
 
+        gem_task = None
+        if gemini_inputs is not None:
+            async def gemini_variant():
+                if "labelled" in gemini_inputs:  # needs the labelled drawing: wait for it, never cancel it
+                    await asyncio.wait({ref_task}, timeout=150)
+                return await gemini_route.run_variant(rd, gemini_inputs, llm=llm)
+            gem_task = asyncio.create_task(gemini_variant())
+
         # the isometric picture is a bonus for the viewer: attach it when it arrives
         if ref_task is not None:
             try:
@@ -504,6 +540,8 @@ async def run(description: str, *, spec: ShapeSpec | None = None, height_mm: flo
                 (rd / "result.json").write_text(json.dumps(result, indent=1))
                 r.status("done", f"{manifest['layer_count']} layers, {status}", done=True,
                          result="result.json", reference=result["reference"])
+        if gem_task is not None:
+            result["gemini_variant"] = await gem_task  # kept in variants/, not in result.json
         return result
 
     except NeedsInput:
@@ -554,9 +592,10 @@ def _write_report(rd: Path, res: dict) -> None:
         lines.append("")
     vol = res.get("volume")
     if vol:
-        plane = f"mirror plane {vol['mirror_axis'].upper()} = 0" if vol["mirror_axis"] else "no mirror plane"
+        how = (f"mirror plane {vol['mirror_axis'].upper()} = 0" if vol.get("mirror_axis")
+               else vol.get("detail") or "no mirror plane")
         flipped = " and ".join(vol.get("flipped_views") or [])
-        lines += ["## Volume", "", f"- Method: {vol['method']}, {plane}"
+        lines += ["## Volume", "", f"- Method: {vol['method']}, {how}"
                   + (f"; mirrored to agree with the top view: {flipped}" if flipped else ""), "",
                   "| Gate | Pass | Detail |", "| --- | --- | --- |"]
         for g, d in vol["gates"].items():
