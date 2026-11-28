@@ -75,6 +75,18 @@ Tests: `.venv/bin/python -m pytest -q tests`
    front by the body. Hollow objects get an inward offset with open ends
    as specified; for mirror objects, cavity parts narrower than two walls are left solid,
    so a handle stays solid.
+
+   Objects on legs around a vertical axis (a three-legged stool, a round table) are
+   **radial**, built from the front view alone. A visual hull cannot make them: front and
+   side show the legs in different places, and the prisms cross into a leg at every
+   pairing (a three-legged stool came out with six). The symmetrised front view is read
+   row by row: a run across the axis is body, scaled from the top's outline (round, or a
+   rounded polygon with a leg under each corner); the outermost run off the axis gives
+   every leg's distance from the axis and its radius at that height. Legs stand at
+   90° + 360° k / n from +X, so an odd count has one at the back. Each body stretch and
+   each leg is lofted through its sections. Espresso draws stools from a little above even
+   when asked for eye level, so a top that closes to a point over a full-width shoulder is
+   cut flat at the shoulder, and rounded leg tips are squared into flat feet.
 6. **Slices**: cut from the final solid, so slices and mesh always agree. 1 SVG unit = 1 mm.
 
 ## Status
@@ -83,6 +95,7 @@ Tests: `.venv/bin/python -m pytest -q tests`
 | --- | --- | --- |
 | Axisymmetric (vase, pawn, bottle) | front | working |
 | Prismatic (gear, cookie cutter, coaster) | top | working |
+| Radial (three-legged stool, round table, tripod) | front | working (legs read from the front view) |
 | Mirror (mug with handle, chair) | front, side, top; front, top with an appendage | working (visual hull) |
 | Free (animal, sculpture) | front, side, top | later |
 
