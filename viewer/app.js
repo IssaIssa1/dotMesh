@@ -611,34 +611,54 @@ async function openEditor() {
   ed.symmetry = data.symmetry;
   ed.selFace = "front";
   ed.sel = ed.faces.front || ed.drawings[0]?.src || null;
-  $("edpics").innerHTML = data.pictures.map((p) => `<figure><img src="${p.url}" alt=""><figcaption>${esc(p.label)}</figcaption></figure>`).join("");
+  ed.pictures = data.pictures;
+  ed.hiddenPics = new Set(JSON.parse(localStorage.getItem(`dotmesh.hidden.${ed.run}`) || "[]"));
+  renderPics();
   sizeCube();
   edMsg(`${data.symmetry}${data.appendage ? ` with a ${esc(data.appendage)}` : ""}: needs ${ed.need.map((f) => `${f}/${OPP[f]}`).join(", ")}`);
   renderEditor();
 }
 
+function renderPics() {
+  const shown = ed.pictures.filter((p) => !ed.hiddenPics.has(p.url));
+  $("edpics").innerHTML = shown.map((p) => `<figure><button class="px" data-hide="${esc(p.url)}" title="Remove this reference picture">×</button>` +
+    `<img src="${p.url}" alt=""><figcaption>${esc(p.label)}</figcaption></figure>`).join("") +
+    (ed.hiddenPics.size ? `<button class="ghost showpics" data-show="1">Show ${ed.hiddenPics.size} removed picture${ed.hiddenPics.size > 1 ? "s" : ""}</button>` : "");
+}
+
+$("edpics").onclick = (e) => {
+  const hide = e.target.closest("[data-hide]")?.dataset.hide;
+  if (hide) ed.hiddenPics.add(hide);
+  else if (e.target.closest("[data-show]")) ed.hiddenPics.clear();
+  else return;
+  localStorage.setItem(`dotmesh.hidden.${ed.run}`, JSON.stringify([...ed.hiddenPics]));
+  renderPics();
+};
+
 function edMsg(t, err = false) { $("edmsg").innerHTML = t; $("edmsg").className = err ? "err" : ""; }
 
 function renderEditor() {
   $("facebar").innerHTML = ["front", "right", "top", "back", "left", "bottom"].map((f) =>
-    `<button class="ghost${ed.faces[f] ? " has" : ""}${f === ed.selFace ? " on" : ""}${ed.need.includes(f) ? " req" : ""}" data-face="${f}">${f}</button>`).join("");
+    `<button class="ghost${ed.faces[f] ? " has" : ""}${f === ed.selFace ? " on" : ""}${ed.need.includes(f) ? " req" : ""}" data-face="${f}">${f}` +
+    (ed.faces[f] ? `<span class="fx" data-clear="${f}" title="Remove the drawing from the ${f} face">×</span>` : "") + `</button>`).join("");
   const d = ed.drawings.find((x) => x.src === ed.faces[ed.selFace]);
   $("faceinfo").innerHTML = `<div><b>${ed.selFace}</b> face → the ${FACE_VIEW[ed.selFace]} view` +
     (["back", "left", "bottom"].includes(ed.selFace) ? ` (mirrored onto it)` : "") + `</div>` +
     `<div>${d ? `Drawing: <b>${esc(d.label)}</b>${d.edited ? " (source edited)" : ""}` : "No drawing on this face."}</div>` +
     `<div class="links">${d ? `<button data-act="clear">Clear this face</button><button data-act="all">Copy to every face</button>` : ""}` +
+    (Object.keys(ed.faces).length ? `<button data-act="clearall">Clear all faces</button>` : "") +
     (ed.faces[OPP[ed.selFace]] && ed.faces[OPP[ed.selFace]] !== ed.faces[ed.selFace]
       ? `<button data-act="copyopp">Copy the ${OPP[ed.selFace]} face's drawing here</button>` : "") + `</div>` +
     `<div class="gen"><input id="genNote" placeholder="optional note for Gemini, e.g. show all three legs" value="${esc(ed.note || "")}">` +
     `<button data-act="gen"${ed.genBusy ? " disabled" : ""}>${ed.genBusy ? `Generating the ${esc(ed.genBusy)} face…` : `Generate the ${ed.selFace} face with Gemini`}</button></div>` +
-    `<div style="margin-top:8px">Drag the cube to turn it; click a face to pick it. Back, left and bottom are mirrored onto front, right and top. ` +
+    `<div style="margin-top:8px">Drag the cube to turn it; click a face to pick it, right-click a face to empty it. Back, left and bottom are mirrored onto front, right and top. ` +
     `A face and its opposite can both have a drawing: the solid keeps only what both show. The same drawing can sit on any number of faces.</div>`;
   $("selFaceName").textContent = ed.selFace;
   $("drawings").innerHTML = ed.drawings.map((x) => {
     const on = Object.entries(ed.faces).filter(([, s]) => s === x.src).map(([f]) => f);
     return `<div class="dcard${x.src === ed.sel ? " sel" : ""}" data-src="${esc(x.src)}"><img src="${x.url}" alt="">` +
       `<div>${esc(x.label)}${x.edited ? " · edited" : ""}${x.drop.size ? ` · ${x.drop.size} part${x.drop.size > 1 ? "s" : ""} off` : ""}</div>` +
-      (on.length ? `<div class="on">on: ${on.join(", ")}</div>` : "") + `</div>`;
+      (on.length ? `<div class="on">on: ${on.map((f) => `<span class="chipx">${f}<span class="fx" data-unface="${f}" title="Take it off the ${f} face">×</span></span>`).join(" ")}</div>` : "") + `</div>`;
   }).join("");
   renderParts();
   refreshCube();
@@ -720,6 +740,8 @@ function highlight(id, on) {
 $("editBtn").onclick = openEditor;
 $("edClose").onclick = () => document.body.classList.remove("editing");
 $("facebar").onclick = (e) => {
+  const clear = e.target.closest("[data-clear]")?.dataset.clear;
+  if (clear) { delete ed.faces[clear]; renderEditor(); return; }
   const f = e.target.closest("button[data-face]")?.dataset.face;
   if (f) { ed.selFace = f; if (ed.faces[f]) ed.sel = ed.faces[f]; aimCube(f); renderEditor(); }
 };
@@ -727,6 +749,7 @@ $("faceinfo").addEventListener("input", (e) => { if (e.target.id === "genNote") 
 $("faceinfo").onclick = (e) => {
   const act = e.target.closest("button[data-act]")?.dataset.act;
   if (act === "clear") delete ed.faces[ed.selFace];
+  if (act === "clearall") ed.faces = {};
   if (act === "copyopp") ed.faces[ed.selFace] = ed.faces[OPP[ed.selFace]];
   if (act === "all") for (const f of FACES) ed.faces[f] = ed.faces[ed.selFace];
   if (act === "gen") { generateFace(ed.selFace); return; }
@@ -748,7 +771,7 @@ async function generateFace(face) {
     ed.drawings.push({ ...j, text, original: text, drop: new Set(j.drop), colors: new Map(), rev: 0, edited: false });
     ed.faces[face] = j.src;
     if (ed.selFace === face) ed.sel = j.src;
-    if (j.picture) $("edpics").insertAdjacentHTML("beforeend", `<figure><img src="${j.picture.url}" alt=""><figcaption>${esc(j.picture.label)}</figcaption></figure>`);
+    if (j.picture) { ed.pictures.push(j.picture); renderPics(); }
     edMsg(`New ${face} face drawn and traced: it is on the ${face} face now. Remove parts below if needed, then rebuild.`);
   } catch (err) {
     edMsg(esc(String(err)), true);
@@ -758,9 +781,12 @@ async function generateFace(face) {
   }
 }
 $("drawings").onclick = (e) => {
+  const unface = e.target.closest("[data-unface]")?.dataset.unface;
+  if (unface) { delete ed.faces[unface]; renderEditor(); return; }
   const src = e.target.closest(".dcard")?.dataset.src;
   if (!src) return;
-  ed.faces[ed.selFace] = src; // any drawing on any face, as many faces as wanted
+  if (ed.faces[ed.selFace] === src) delete ed.faces[ed.selFace]; // clicked again: off this face
+  else ed.faces[ed.selFace] = src; // any drawing on any face, as many faces as wanted
   ed.sel = src;
   renderEditor();
 };
@@ -791,6 +817,24 @@ $("svgReset").onclick = () => {
   $("svgsrc").value = d.text;
   renderEditor();
 };
+
+function faceUnder(e) {
+  const r = cubeCanvas.getBoundingClientRect();
+  const m = new THREE.Vector2(((e.clientX - r.left) / r.width) * 2 - 1, -((e.clientY - r.top) / r.height) * 2 + 1);
+  const rc = new THREE.Raycaster();
+  rc.setFromCamera(m, cubeCam);
+  const hit = rc.intersectObject(cube)[0];
+  return hit ? FACES[hit.face.materialIndex] : null;
+}
+cubeCanvas.addEventListener("contextmenu", (e) => {
+  const f = faceUnder(e);
+  if (!f) return;
+  e.preventDefault();
+  delete ed.faces[f];
+  ed.selFace = f;
+  edMsg(`Removed the drawing from the ${f} face.`);
+  renderEditor();
+});
 
 // a click (not a drag) on the cube picks the face under the pointer
 let cubeDown = null;
