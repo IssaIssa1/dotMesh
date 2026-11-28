@@ -132,36 +132,119 @@ def _aspect_gate(spec: ShapeSpec, view: str, sil: silhouette.Silhouette) -> dict
             "far": not 1 / FAR_FROM_PLAN <= ratio <= FAR_FROM_PLAN}
 
 
-async def _draw_view(run: Run, esp: EspressoClient, llm, spec: ShapeSpec, view: str,
-                     photos: list[tuple[int, ReferenceImage]] = ()) -> tuple[Candidate | None, list[Candidate]]:
-    """Draw one view: the user's photos of that side first, then the wordings, one at a time,
-    until a drawing is usable. One at a time because only two drawings are in flight at once
-    (shared by all views): a second wording drawn on speculation held the other views back
-    (live mouse: the side waited 12 s, the top 22 s) and rarely differs from the first.
-    The photo goes first and alone, so a quicker drawing from words cannot win over it."""
-    tried: list[Candidate] = []
+Source = tuple[str, "ReferenceImage | None", str, str]  # prompt, photo, label for messages, tag for the log
+
+
+def _sources(spec: ShapeSpec, view: str, photos: list[tuple[int, ReferenceImage]] = ()) -> list[Source]:
+    """What a view can be drawn from, in order: the user's photos of that side, then the wordings."""
     words = esp_prompts.wordings(spec, view)
-    # (prompt, image, label for messages, tag for the call log)
-    sources: list[tuple[str, ReferenceImage | None, str, str]] = [
-        (esp_prompts.image_prompt(spec), img, "the photo" if len(photos) == 1 else f"photo {k + 1}",
-         f"{view} · from your photo") for k, img in photos]
-    sources += [(w, None, f"wording {n + 1}", f"{view} · wording {n + 1}") for n, w in enumerate(words)]
-    for i, (prompt, img, label, tag) in enumerate(sources):
+    out: list[Source] = [(esp_prompts.image_prompt(spec), img, "the photo" if len(photos) == 1 else f"photo {k + 1}",
+                          f"{view} · from your photo") for k, img in photos]
+    return out + [(w, None, f"wording {n + 1}", f"{view} · wording {n + 1}") for n, w in enumerate(words)]
+
+
+async def _draw_view(run: Run, esp: EspressoClient, llm, spec: ShapeSpec, view: str, sources: list[Source],
+                     start: int = 0, once: bool = False) -> tuple[Candidate | None, list[Candidate], int]:
+    """Draw one view from `sources[start:]`, one at a time, until a drawing is usable (`once`:
+    stop after one drawing, for the picker's "draw another"). Returns the usable drawing,
+    every drawing made, and the next source. One at a time because only two drawings are in
+    flight at once (shared by all views): a second wording drawn on speculation held the
+    other views back (live mouse: the side waited 12 s, the top 22 s) and rarely differs
+    from the first. The photo goes first and alone, so a quicker drawing from words cannot
+    win over it."""
+    tried: list[Candidate] = []
+    n_words = sum(1 for s in sources if s[1] is None)
+    i = start
+    while i < len(sources) and not (once and tried):
+        prompt, img, label, tag = sources[i]
+        i += 1
         run.status("draw", f"{view} view: drawing from {label}" if img else
-                   f"{view} view: drawing {label} of {len(words)}", view=view)
+                   f"{view} view: drawing {label} of {n_words}", view=view)
         try:
             d = await esp.draw(prompt, image=img, run_dir=run.dir, tag=tag)
         except (UnsupportedRequest, ImageRejected) as e:
             run.status("draw", f"{view} view: Espresso could not draw {label}"
                        + (f" ({e.message[:120]})" if img else ""))
             continue
-        cand = await _evaluate(run, llm, spec, view, i, prompt, d.svg, d.call_id,
+        cand = await _evaluate(run, llm, spec, view, i - 1, prompt, d.svg, d.call_id,
                                label=label, from_image=img is not None)
         tried.append(cand)
         if cand.usable:
-            _record(run, {"event": "accepted", "call_id": cand.call_id, "view": view})
-            return cand, tried
-    return None, tried
+            return cand, tried, i
+    return None, tried, i
+
+
+# Web runs pause after the drawings for the user to pick the one each view is built from:
+# run id -> {"queue": messages from the server, "allowed": {view: indices}, "more": views}
+_pending_choices: dict[str, dict] = {}
+LEAVE_OUT = -1  # a pick that stands in for the view from the other two
+
+
+def _offer(run: Run, c: Candidate) -> dict:
+    """What the viewer needs to show one drawing as a choice."""
+    return {"index": c.index, "label": c.label, "from_image": c.from_image,
+            "png": c.png_file if (run.dir / c.png_file).exists() else None,
+            "usable": c.usable, "failed": c.hard_failures,
+            "shows": (c.verdict or {}).get("view_shown")}
+
+
+def submit_choice(run_id: str, picks: dict[str, int]) -> None:
+    """The web app's answer for a run waiting at the choose stage: one drawing index per view
+    (LEAVE_OUT for one view a hull object can do without). Raises KeyError when the run is
+    not waiting, ValueError when a pick is not on offer."""
+    if run_id not in _pending_choices:
+        raise KeyError(run_id)
+    allowed = _pending_choices[run_id]["allowed"]
+    missing = set(allowed) - set(picks)
+    if missing:
+        raise ValueError(f"pick a drawing for: {', '.join(sorted(missing))}")
+    for view, idx in picks.items():
+        if view not in allowed or idx not in allowed[view]:
+            raise ValueError(f"{view} view: drawing {idx} is not one of the choices")
+    if sum(i == LEAVE_OUT for i in picks.values()) > 1:
+        raise ValueError("only one view can be left out")
+    _pending_choices[run_id]["queue"].put_nowait(("pick", {v: int(picks[v]) for v in allowed}))
+
+
+def request_more(run_id: str, view: str) -> None:
+    """The picker's "draw another": one more drawing of `view`, from its next wording."""
+    if run_id not in _pending_choices:
+        raise KeyError(run_id)
+    if view not in _pending_choices[run_id]["more"]:
+        raise ValueError(f"{view} view: no other wording to draw it from")
+    _pending_choices[run_id]["queue"].put_nowait(("more", view))
+
+
+async def _choose(run: Run, esp: EspressoClient, llm, spec: ShapeSpec, sources: dict[str, list[Source]],
+                  tried: dict[str, list[Candidate]], accepted: dict[str, Candidate], next_src: dict[str, int],
+                  can_leave_out: bool) -> dict[str, Candidate]:
+    """Pause at "choose" until the user picks a drawing per view. Every drawing made is on
+    offer, the usable one preselected; one that failed a check can be picked too (the report
+    says so). "Draw another" draws the view's next wording and offers it as well."""
+    queue: asyncio.Queue = asyncio.Queue()
+    auto = {v: (accepted[v].index if v in accepted else None) for v in spec.views}
+    try:
+        while True:
+            offers = {v: [_offer(run, c) for c in tried[v] if c.sil is not None and c.sil.mask.size > 4]
+                      for v in spec.views}
+            more = {v for v in spec.views if next_src[v] < len(sources[v])}
+            _pending_choices[run.dir.name] = {
+                "queue": queue, "more": more,
+                "allowed": {v: {o["index"] for o in offers[v]} | ({LEAVE_OUT} if can_leave_out else set())
+                            for v in spec.views}}
+            run.status("choose", "pick the drawing each view is built from", done=False, offers=offers,
+                       auto=auto, more=sorted(more), leave_out=can_leave_out)
+            kind, arg = await queue.get()
+            if kind == "more":
+                cand, new, next_src[arg] = await _draw_view(run, esp, llm, spec, arg, sources[arg],
+                                                            start=next_src[arg], once=True)
+                tried[arg] += new
+                if cand is not None and auto[arg] is None:
+                    auto[arg] = cand.index
+                continue
+            return {v: next(c for c in tried[v] if c.index == i) for v, i in arg.items() if i != LEAVE_OUT}
+    finally:
+        _pending_choices.pop(run.dir.name, None)
 
 
 def _record(run: Run, rec: dict) -> None:
@@ -331,7 +414,7 @@ async def run(description: str, *, spec: ShapeSpec | None = None, height_mm: flo
               emit: Callable[[str, str], None] | None = None,
               image: ReferenceImage | None = None, images: list[ReferenceImage] | None = None,
               image_views: list[str | None] | None = None, reference: bool = True,
-              gemini_inputs: list[str] | None = None) -> dict:
+              gemini_inputs: list[str] | None = None, choose: bool = False) -> dict:
     """`images` are reference photos of the user's own object (`image`: one photo): the
     planner sees them, each view a photo shows straight on is drawn from it first, and the
     viewer gets a labelled drawing of the first. `image_views`: the view the user says each
@@ -339,7 +422,9 @@ async def run(description: str, *, spec: ShapeSpec | None = None, height_mm: flo
     `reference`: also draw a picture for the viewer (the command line has no use for it).
 
     `gemini_inputs` (a list, possibly empty) also builds the object the Gemini way once the
-    F13 solid is done, from those pictures (see gemini_route.py), for comparison."""
+    F13 solid is done, from those pictures (see gemini_route.py), for comparison.
+    `choose` pauses the run after the drawings (stage "choose") until the user picks one
+    drawing per view through submit_choice(); otherwise the usable drawings are used."""
     images = list(images or ([image] if image is not None else []))
     image_views = list(image_views or [])[:len(images)]
     image_views += [None] * (len(images) - len(image_views))
@@ -428,28 +513,47 @@ async def run(description: str, *, spec: ShapeSpec | None = None, height_mm: flo
             except EspressoError:
                 return None
 
-        photos_for = {v: [(k, images[k]) for k, p in enumerate(pv) if p == v] for v in spec.views}
-        outcomes = await asyncio.gather(*(_draw_view(r, esp, llm, spec, v, photos_for[v]) for v in spec.views))
+        sources = {v: _sources(spec, v, [(k, images[k]) for k, p in enumerate(pv) if p == v]) for v in spec.views}
+        outcomes = await asyncio.gather(*(_draw_view(r, esp, llm, spec, v, sources[v]) for v in spec.views))
         # started only now so it never takes a request slot from a view; never blocks the solid
         ref_task = asyncio.create_task(reference_picture()) if reference else None
-        tried = {v: t for v, (_, t) in zip(spec.views, outcomes)}
-        accepted = {v: c for v, (c, _) in zip(spec.views, outcomes) if c is not None}
+        tried = {v: t for v, (_, t, _) in zip(spec.views, outcomes)}
+        accepted = {v: c for v, (c, _, _) in zip(spec.views, outcomes) if c is not None}
+        next_src = {v: n for v, (_, _, n) in zip(spec.views, outcomes)}
         best_effort: list[str] = []
+
+        # which views the solid can do without: one of a hull object's three
+        hull_object = spec.symmetry in ("mirror", "free")
+        can_stand_in = hull_object and set(spec.views) == set(hull.VIEWS)
+
+        # 5b. the web app pauses: the user picks, view by view, the drawing the solid is built from
+        by_user = False
+        if choose:
+            blank = [v for v in spec.views if next_src[v] >= len(sources[v])
+                     and not any(c.sil is not None and c.sil.mask.size > 4 for c in tried[v])]
+            if blank and not (can_stand_in and len(blank) == 1):
+                raise ViewsUnavailable(_missing_message(spec, blank, tried), blank)
+            accepted = await _choose(r, esp, llm, spec, sources, tried, accepted, next_src, can_stand_in)
+            by_user = True
+        for v, c in accepted.items():
+            _record(r, {"event": "accepted", "call_id": c.call_id, "view": v,
+                        "chosen_by": "user" if by_user else "auto"})
+            if by_user and not c.usable:
+                best_effort.append(f"{v} view: you built from {c.label}, which fails {', '.join(c.hard_failures)}")
         result["candidates"] = {
             v: [{"index": c.index, "label": c.label, "from_image": c.from_image, "prompt": c.prompt,
                  "svg": c.svg_file, "png": c.png_file, "gates": c.gates, "usable": c.usable,
                  "accepted": c is accepted.get(v)} for c in t] for v, t in tried.items()}
 
-        # which views the solid can do without: one of a hull object's three
-        hull_object = spec.symmetry in ("mirror", "free")
-        can_stand_in = hull_object and set(spec.views) == set(hull.VIEWS)
         missing = [v for v in spec.views if v not in accepted]
         if missing and not (can_stand_in and len(missing) == 1):
             raise ViewsUnavailable(_missing_message(spec, missing, tried), missing)
         for v in missing:
             _record(r, {"event": "left_out", "view": v})
-            r.status("draw", f"{v} view: no usable drawing; the other two views make the shape")
-            best_effort.append(f"{v} view: no usable drawing (the drawings show: "
+            r.status("draw", f"{v} view: {'left out by you' if by_user else 'no usable drawing'}; "
+                             f"the other two views make the shape")
+            best_effort.append(f"{v} view: left out by you; stood in for from the other two views" if by_user else
+                               f"{v} view: no usable drawing (the drawings show: "
                                f"{', '.join(c.shows() for c in tried[v]) or 'nothing'}); "
                                f"stood in for from the other two views")
 

@@ -78,6 +78,14 @@
   .pics figure { margin: 0; background: #fff; border-radius: 8px; overflow: hidden; }
   .pics img { width: 100%; display: block; }
   .pics figcaption { background: var(--bg); color: var(--dim); font-size: 11.5px; padding: 4px 8px; }
+  .pics figure.pick { cursor: pointer; outline: 2px solid transparent; outline-offset: -2px; }
+  .pics figure.pick.on { outline-color: var(--accent); }
+  .pics figure.pick:hover { outline-color: var(--dim); }
+  .pics .nopic { aspect-ratio: 4 / 3; display: grid; place-items: center; background: #eceef2; color: #777; font-size: 12px; }
+  .pick-intro { font-size: 12px; color: var(--dim); margin: 0; }
+  .pick-view h3 { font-size: 12px; color: var(--text); margin: 8px 0 4px; font-weight: 600; }
+  .pick-view { display: grid; gap: 6px; margin-bottom: 6px; }
+  #buildPick { width: 100%; margin-top: 4px; }
   #layer { background: var(--bg); border: 1px solid var(--line); border-radius: 8px; padding: 10px; }
   #layer svg { width: 100%; height: auto; max-height: 240px; display: block; }
   #layer svg path { fill: var(--accent); }

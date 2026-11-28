@@ -19,7 +19,7 @@ from pydantic import BaseModel, Field, model_validator
 from . import gemini_route
 from .config import ROOT, get_settings
 from .espresso import reference_image
-from .pipeline import NeedsInput, new_run_dir, run
+from .pipeline import NeedsInput, new_run_dir, request_more, run, submit_choice
 
 settings = get_settings()
 settings.runs_dir.mkdir(parents=True, exist_ok=True)
@@ -100,7 +100,7 @@ async def generate(req: GenerateRequest):
     async def job():
         try:
             await run(req.description, height_mm=req.height_mm, layer_mm=req.layer_mm, run_dir=rd,
-                      images=images, image_views=views, gemini_inputs=req.gemini_inputs)
+                      images=images, image_views=views, gemini_inputs=req.gemini_inputs, choose=True)
         except NeedsInput:
             pass  # status.json already holds the question
         except Exception:  # noqa: BLE001 - status.json already holds the error
@@ -108,6 +108,39 @@ async def generate(req: GenerateRequest):
 
     _tasks[rd.name] = asyncio.create_task(job())
     return {"id": rd.name}
+
+
+class ChoiceRequest(BaseModel):
+    views: dict[str, int]  # view -> the index of the drawing to build it from; -1 leaves it out
+
+
+@app.post("/api/runs/{run_id}/choose")
+async def choose_drawings(run_id: str, req: ChoiceRequest):
+    _run_dir(run_id)
+    try:
+        submit_choice(run_id, req.views)
+    except KeyError:
+        raise HTTPException(409, "this run is not waiting for a choice") from None
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from e
+    return {"ok": True}
+
+
+class MoreRequest(BaseModel):
+    view: str
+
+
+@app.post("/api/runs/{run_id}/more")
+async def draw_more(run_id: str, req: MoreRequest):
+    """The picker's "draw another": one more drawing of a view, from its next wording."""
+    _run_dir(run_id)
+    try:
+        request_more(run_id, req.view)
+    except KeyError:
+        raise HTTPException(409, "this run is not waiting for a choice") from None
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from e
+    return {"ok": True}
 
 
 @app.get("/api/runs")

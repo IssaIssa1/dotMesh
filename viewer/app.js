@@ -557,9 +557,56 @@ async function generate() {
   }
 }
 
+// The run pauses at "choose": one drawing per view is offered, and the user picks which one
+// the solid is built from. The default (the first drawing that passes every check) is outlined.
+function renderChoices(id, ev) {
+  const { offers, auto } = ev;
+  const more = new Set(ev.more || []);
+  const picks = Object.fromEntries(Object.entries(auto).filter(([, i]) => i !== null && i !== undefined));
+  const caption = (o) => `${o.from_image ? "traced from your photo" : esc(o.label)} · ` +
+    (o.usable ? "passes the checks" : `fails ${esc(o.failed.join(", ") || "the visual check")}` +
+      (o.shows && !o.usable ? ` (shows: ${esc(o.shows)})` : ""));
+  const views = Object.keys(offers);
+  const ready = () => views.every((v) => v in picks) && Object.values(picks).filter((i) => i === -1).length <= 1;
+  $("pics").innerHTML = `<p class="pick-intro">Click the drawing each view should be built from. ` +
+    `Drawings that failed a check can be picked, but the solid may come out wrong.</p>` +
+    views.map((v) => `<div class="pick-view"><h3>${esc(v)} view</h3>` +
+      offers[v].map((o) => `<figure class="pick ${o.index === auto[v] ? "on" : ""}" data-view="${esc(v)}" data-index="${o.index}">` +
+        (o.png ? `<img src="/runs/${id}/${o.png}" alt="${esc(v)} drawing">` : `<div class="nopic">no picture</div>`) +
+        `<figcaption>${caption(o)}</figcaption></figure>`).join("") +
+      (ev.leave_out ? `<figure class="pick" data-view="${esc(v)}" data-index="-1">` +
+        `<div class="nopic">leave it out: build from the other two views</div></figure>` : "") +
+      (more.has(v) ? `<button class="ghost more" data-view="${esc(v)}">Draw another ${esc(v)} view</button>` : "") +
+      `</div>`).join("") +
+    `<button id="buildPick">Build the solid from these</button>`;
+  const sync = () => { $("buildPick").disabled = !ready(); };
+  $("pics").querySelectorAll("figure.pick").forEach((f) => f.onclick = () => {
+    picks[f.dataset.view] = +f.dataset.index;
+    $("pics").querySelectorAll(`figure.pick[data-view="${f.dataset.view}"]`).forEach((x) => x.classList.toggle("on", x === f));
+    sync();
+  });
+  $("pics").querySelectorAll("button.more").forEach((b) => b.onclick = async () => {
+    b.disabled = true;
+    b.textContent = "Drawing…";
+    const r = await fetch(`/api/runs/${id}/more`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ view: b.dataset.view }) });
+    if (!r.ok) { log(await r.text(), "err"); b.disabled = false; }
+  });
+  sync();
+  $("buildPick").onclick = async (e) => {
+    e.target.disabled = true;
+    e.target.textContent = "Building…";
+    const r = await fetch(`/api/runs/${id}/choose`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ views: picks }) });
+    if (!r.ok) {
+      log(await r.text(), "err");
+      e.target.disabled = false;
+      e.target.textContent = "Build the solid from these";
+    }
+  };
+}
+
 async function follow(id) {
   setDevRun(id);
-  let seen = 0, loaded = false, waits = 0;
+  let seen = 0, loaded = false, waits = 0, shownChoice = null;
   for (;;) {
     if (loaded && ++waits > 180) return; // the reference picture never came; stop polling
     await new Promise((r) => setTimeout(r, 900));
@@ -571,6 +618,11 @@ async function follow(id) {
     }
     if (s.stage === "needs_input") { log("Add that detail to the description and generate again.", "q"); return; }
     if (s.stage === "error") return;
+    const last = ev[ev.length - 1];
+    if (s.stage === "choose" && last?.offers && last.ts !== shownChoice) {
+      shownChoice = last.ts;
+      renderChoices(id, last);
+    }
     if (s.done && !loaded) {
       loaded = true;
       await refreshRuns();
