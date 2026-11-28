@@ -7,6 +7,7 @@ Colour-distance thresholding is not used; it fails on white objects (the mug is 
 """
 from __future__ import annotations
 
+import copy
 import io
 import re
 import xml.etree.ElementTree as ET
@@ -22,11 +23,25 @@ SVG_NS = "http://www.w3.org/2000/svg"
 ET.register_namespace("", SVG_NS)
 SHAPES = {"path", "rect", "circle", "ellipse", "polygon", "polyline", "line"}
 
-# Parts that are not solid matter seen from outside: rim ellipses showing the opening,
-# shadows, reflections. Matched against the part-name comment of each component.
-DROP_PART = re.compile(
-    r"\b(opening|interior|inside|cavity|hole|shadow|reflection|highlight|shine|gloss|glare|"
-    r"ground|floor|surface|background|backdrop|label|text|steam|smoke|sparkle)\b", re.I)
+# Part names are matched against the comment that names each component. Paint on the
+# object (a label, a highlight, a "top surface") is never dropped: recoloured black it is
+# part of the outline, and dropping it either punches a hole or, for a step block whose top
+# was named "top surface", throws away 84 % of the object.
+#
+# Not the object at all: dropped wherever it is.
+NOT_OBJECT = re.compile(r"\b(shadow|reflection|ground|floor|background|backdrop|steam|smoke|sparkle|text)\b", re.I)
+# The object's inside, seen through an opening. Dropped where it sticks out of the outline
+# (a rim ellipse seen slightly from above). Where the object surrounds it, dropping it would
+# punch a hole, and a hole in a view is a tunnel through the whole solid (the engine's
+# "cylinder head cavity": two vertical tunnels), so it is kept, unless it is a real hole.
+SEE_THROUGH = re.compile(r"\b(opening|mouth|interior|inside|cavity|hole|bore)\b", re.I)
+THROUGH_HOLE = re.compile(r"\b(hole|bore)\b", re.I)
+STICKS_OUT = 0.1        # a see-through part with more than this outside the rest's outline is at the edge
+MAX_DROP_SHARE = 0.25   # see-through parts never take away more of the silhouette than this
+DECIDE_PX = 512         # render size for the drop decisions
+# Espresso stops at 200 parts (27 engine drawings had exactly 200, finish "stop"), so a
+# drawing with that many is probably cut off.
+PART_CAP = 200
 
 LONG_SIDE_PX = 2048
 
@@ -40,6 +55,7 @@ class Silhouette:
     parts: list[str]
     dropped: list[str]
     gates: dict = field(default_factory=dict)
+    kept_back: list[str] = field(default_factory=list)  # see-through parts kept: dropping them punches a hole
 
     @property
     def passed(self) -> bool:
@@ -73,9 +89,57 @@ def _part_name(g: ET.Element) -> str | None:
     return None
 
 
-def prepare_svg(svg: str) -> tuple[str, list[str], list[str], tuple[float, float]]:
+def _components(root: ET.Element) -> list[tuple[ET.Element, str]]:
+    return [(g, _part_name(g) or g.get("id") or "") for g in root.iter(f"{{{SVG_NS}}}g")
+            if (g.get("id") or "").startswith("component")]
+
+
+def _without(root: ET.Element, keep) -> str:
+    """The black SVG with only the components keep(index) accepts."""
+    r = copy.deepcopy(root)
+    parent = {c: p for p in r.iter() for c in p}
+    for i, (g, _) in enumerate(_components(r)):
+        if not keep(i):
+            parent[g].remove(g)
+    return ET.tostring(r, encoding="unicode")
+
+
+def _decide_mask(svg: str) -> np.ndarray:
+    png = render_png(svg, long_side=DECIDE_PX, background="#ffffff")
+    return close_seams(np.asarray(Image.open(io.BytesIO(png)).convert("L")) < 128)
+
+
+def _decide_drops(root: ET.Element, through: bool) -> tuple[set[int], list[str]]:
+    """Indices of the components to drop, and the names of see-through parts kept back."""
+    comps = _components(root)
+    drop = {i for i, (_, n) in enumerate(comps) if NOT_OBJECT.search(n)}
+    see = [i for i, (_, n) in enumerate(comps) if i not in drop and SEE_THROUGH.search(n)]
+    if not see:
+        return drop, []
+    rest = _decide_mask(_without(root, lambda i: i not in drop and i not in see))
+    inside = ndimage.binary_fill_holes(rest)
+    full = _decide_mask(_without(root, lambda i: i not in drop))
+    out, kept_back = set(), []
+    for i in see:
+        name = comps[i][1]
+        part = _decide_mask(_without(root, lambda j: j == i))
+        outside = (part & ~inside).sum() / max(1, part.sum())
+        if outside <= STICKS_OUT and not (through or THROUGH_HOLE.search(name)):
+            kept_back.append(name)
+        else:
+            out.add(i)
+    if out:
+        kept = _decide_mask(_without(root, lambda i: i not in drop and i not in out))
+        if (full & ~kept).sum() > MAX_DROP_SHARE * max(1, full.sum()):
+            kept_back += [comps[i][1] for i in sorted(out)]  # too much of the object to be an opening
+            out = set()
+    return drop | out, kept_back
+
+
+def prepare_svg(svg: str, through: bool = False) -> tuple[str, list[str], list[str], tuple[float, float], list[str]]:
     """Return a black-on-transparent SVG of only the solid parts, the part names kept and
-    dropped, and the viewBox size."""
+    dropped, the viewBox size, and the see-through parts kept because the object surrounds
+    them. `through`: such a part is a real hole (the top view of a flat-sided object)."""
     parser = ET.XMLParser(target=ET.TreeBuilder(insert_comments=True))
     root = ET.fromstring(svg, parser=parser)
     vb = [float(x) for x in re.split(r"[ ,]+", (root.get("viewBox") or "").strip()) if x] or \
@@ -90,18 +154,7 @@ def prepare_svg(svg: str) -> tuple[str, list[str], list[str], tuple[float, float
         if p is not None and el in list(p):
             p.remove(el)
 
-    # 1. whole parts by name
-    for g in list(root.iter(f"{{{SVG_NS}}}g")):
-        if not (g.get("id") or "").startswith("component"):
-            continue
-        name = _part_name(g) or g.get("id")
-        if DROP_PART.search(name or ""):
-            dropped.append(name)
-            remove(g)
-        else:
-            kept.append(name)
-
-    # 2. text, invisible and faint elements, full-canvas background rects
+    # 1. text, invisible and faint elements, full-canvas background rects
     for el in list(root.iter()):
         if el.tag is ET.Comment:
             continue
@@ -119,7 +172,7 @@ def prepare_svg(svg: str) -> tuple[str, list[str], list[str], tuple[float, float
                 dropped.append("background-rect")
                 remove(el)
 
-    # 3. recolour: every filled shape solid black, every stroke black
+    # 2. recolour: every filled shape solid black, every stroke black
     for el in root.iter():
         if el.tag is ET.Comment:
             continue
@@ -137,7 +190,26 @@ def prepare_svg(svg: str) -> tuple[str, list[str], list[str], tuple[float, float
         if tag in SHAPES and fill is None and tag not in ("line", "polyline"):
             el.set("fill", "#000")  # SVG default fill is black anyway; make it explicit
 
-    return ET.tostring(root, encoding="unicode"), kept, dropped, (vw, vh)
+    # 3. whole parts by name (decided on the black drawing, so every part is solid)
+    drop, kept_back = _decide_drops(root, through)
+    for i, (g, name) in enumerate(_components(root)):
+        if i in drop:
+            dropped.append(name)
+            remove(g)
+        else:
+            kept.append(name)
+    return ET.tostring(root, encoding="unicode"), kept, dropped, (vw, vh), kept_back
+
+
+def close_seams(raw: np.ndarray, frac: float = 0.004) -> np.ndarray:
+    """Close gaps up to frac of the image's long side: a morphological closing by a disk,
+    done with two distance transforms (the same pixels as binary_closing with a disk of
+    that radius, about 3x faster on a 2048 px drawing)."""
+    rad = max(1, round(frac * max(raw.shape)))
+    p = np.pad(raw, rad + 1)
+    grown = ndimage.distance_transform_edt(~p) <= rad
+    closed = ndimage.distance_transform_edt(grown) > rad
+    return closed[rad + 1:-rad - 1, rad + 1:-rad - 1] | raw
 
 
 def render_png(svg: str, long_side: int = LONG_SIDE_PX, background: str | None = "#ffffff") -> bytes:
@@ -148,10 +220,12 @@ def render_png(svg: str, long_side: int = LONG_SIDE_PX, background: str | None =
     return bytes(resvg_py.svg_to_bytes(svg_string=svg, background=background, **kw))
 
 
-def extract(svg: str, view: str = "front") -> Silhouette:
+def extract(svg: str, view: str = "front", through: bool = False) -> Silhouette:
+    """`through`: a see-through part the object surrounds is a real hole (the top view of a
+    flat-sided object, where an opening goes all the way through)."""
     gates: dict = {}
     try:
-        clean, kept, dropped, _ = prepare_svg(svg)
+        clean, kept, dropped, _, kept_back = prepare_svg(svg, through)
         png = render_png(clean, background="#ffffff")
         img = np.asarray(Image.open(io.BytesIO(png)).convert("L"))
         gates["G1_renders"] = {"pass": True}
@@ -159,18 +233,18 @@ def extract(svg: str, view: str = "front") -> Silhouette:
         gates["G1_renders"] = {"pass": False, "error": str(e)[:200]}
         empty = np.zeros((2, 2), bool)
         return Silhouette(empty, empty, (0, 0, 1, 1), 1.0, [], [], gates)
+    n_parts = len(kept) + len([d for d in dropped if d != "background-rect"])
+    gates["G13_complete"] = {"pass": n_parts < PART_CAP, "parts": n_parts}
 
     raw = img < 128
     # Espresso leaves hairline seams between parts (gear: rim | web | hub), which would
     # split one object into several bodies. Close gaps up to ~0.4 % of the image; real
     # openings (a bore, a handle loop) are far wider.
-    rad = max(1, round(0.004 * max(raw.shape)))
-    m = ndimage.binary_closing(np.pad(raw, rad), structure=morphology.disk(rad))[rad:-rad, rad:-rad]
-    m = m | raw
+    m = close_seams(raw)
     fg = int(m.sum())
     if fg == 0:
         gates["G3_single_object"] = {"pass": False, "share": 0.0}
-        return Silhouette(m, m, (0, 0, 1, 1), 1.0, kept, dropped, gates)
+        return Silhouette(m, m, (0, 0, 1, 1), 1.0, kept, dropped, gates, kept_back)
 
     # fill only small holes, so a handle loop survives
     m = morphology.remove_small_holes(m, max_size=max(16, int(0.005 * fg)))
@@ -196,7 +270,7 @@ def extract(svg: str, view: str = "front") -> Silhouette:
                            "fill": round(frame, 3)}
 
     crop = m[y0:y1, x0:x1]
-    return Silhouette(crop, m, (x0, y0, x1, y1), (x1 - x0) / (y1 - y0), kept, dropped, gates)
+    return Silhouette(crop, m, (x0, y0, x1, y1), (x1 - x0) / (y1 - y0), kept, dropped, gates, kept_back)
 
 
 def mirror_iou(mask: np.ndarray, span: float = 0.1) -> tuple[float, float]:
