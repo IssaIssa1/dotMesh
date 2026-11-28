@@ -394,6 +394,18 @@ def _front_body(front: np.ndarray) -> tuple[np.ndarray, float]:
     return body, n / 2
 
 
+def appendage_side(mask: np.ndarray) -> int:
+    """+1 when the appendage sticks out to the image's right of the body, -1 to the left, 0
+    when no appendage shows."""
+    body, axis = _front_body(mask)
+    app = ndimage.binary_opening(mask & ~body, iterations=2)
+    c = int(axis)
+    right, left = int(app[:, c + 1:].sum()), int(app[:, :c].sum())
+    if max(right, left) < 0.01 * mask.sum():
+        return 0
+    return 1 if right > left else -1
+
+
 def revolved_body_with_appendage(hull: Manifold, front_raw: np.ndarray, front: np.ndarray,
                                  top: np.ndarray, W: float, H: float, interior: Interior,
                                  rim: bool = False) -> tuple[Manifold, list[str]] | None:
@@ -513,8 +525,16 @@ def build(masks: dict[str, np.ndarray], spec: ShapeSpec, rim_views: set[str] = f
     secs, hull, ious = carve(prep.masks)
     fv, flipped = FREE_AXIS_VIEW[axis], None
     alt = dict(prep.masks, **{fv: prep.masks[fv][:, ::-1]})
-    secs2, hull2, ious2 = carve(alt)
-    if hull2.volume() > 1.03 * hull.volume():
+    if prep.side_derived and fv == "front":
+        # An appendage is a few percent of the volume, too little for the volume test: ask
+        # directly which side of the body it is on in the front and in the top view.
+        sf, st = appendage_side(prep.masks["front"]), appendage_side(prep.masks["top"])
+        if sf and st and sf != st:
+            notes.append("front view mirrored: its appendage was on the other side from the top view's")
+            secs, hull, ious = carve(alt)
+            flipped, prep.masks = fv, alt
+    elif (secs2_hull := carve(alt))[1].volume() > 1.03 * hull.volume():
+        secs2, hull2, ious2 = secs2_hull
         notes.append(f"{fv} view mirrored to agree with the top view "
                      f"(hull volume {hull.volume() / hull2.volume():.0%} of the mirrored one as drawn)")
         secs, hull, ious, flipped = secs2, hull2, ious2, fv

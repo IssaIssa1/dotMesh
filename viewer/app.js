@@ -194,11 +194,15 @@ function selectPlate(i) {
 // ---------- panels ----------
 function renderPanels(res, man) {
   const figs = [];
-  if (res.reference_image) figs.push(`<figure><img src="/runs/${res.id}/${res.reference_image}" alt="your photo"><figcaption>your photo</figcaption></figure>`);
+  const assets = res.assets_from || res.id; // an edit run points at its parent's pictures
+  if (res.reference_image) figs.push(`<figure><img src="/runs/${assets}/${res.reference_image}" alt="your photo"><figcaption>your photo</figcaption></figure>`);
+  for (const [v, rel] of Object.entries(res.generated_views || {}))
+    figs.push(`<figure><img src="/runs/${assets}/${rel}" alt="generated ${v} view"><figcaption>${v} view generated from your photo</figcaption></figure>`);
   figs.push(...Object.entries(res.views).map(([v, info]) =>
-    `<figure><img src="/runs/${res.id}/${info.png}" alt="${v} view"><figcaption>${v} view (${info.from_image ? "traced from your photo, " : ""}used for the shape)</figcaption></figure>`));
+    `<figure><img src="/runs/${res.id}/${info.png}" alt="${v} view"><figcaption>${v} view (${info.face ? `your edit, ${info.face} face, ` : info.from_image ? "traced from a picture, " : ""}used for the shape)</figcaption></figure>`));
   if (res.reference) figs.push(`<figure><img src="/runs/${res.id}/${res.reference}" alt="reference"><figcaption>${res.reference_image ? "Espresso's labelled drawing of your photo" : "reference picture"}</figcaption></figure>`);
   $("pics").innerHTML = figs.join("");
+  $("editBtn").hidden = false;
   $("dl").innerHTML = [
     [`/runs/${res.id}/mesh.stl`, "STL (print)"], [`/runs/${res.id}/mesh.glb`, "GLB (3D)"],
     [`/api/runs/${res.id}/slices.zip`, "Slices ZIP"], [`/runs/${res.id}/report.md`, "Report"],
@@ -289,7 +293,7 @@ async function generate() {
   }
 }
 
-async function follow(id) {
+async function follow(id, { reference = true } = {}) {
   setDevRun(id);
   let seen = 0, loaded = false, waits = 0;
   for (;;) {
@@ -308,7 +312,7 @@ async function follow(id) {
       await refreshRuns();
       await loadRun(id);
       $("play").click();
-      if (s.reference) return;
+      if (s.reference || !reference) return;
     } else if (s.done && s.reference) {
       renderPanels(await (await fetch(`/runs/${id}/result.json`)).json(), state.man);
       await refreshRuns();
@@ -467,6 +471,280 @@ $("desc").addEventListener("keydown", (e) => { if (e.key === "Enter" && (e.metaK
 $("ideas").innerHTML = IDEAS.map((i) => `<span class="chip">${i}</span>`).join("");
 $("ideas").querySelectorAll(".chip").forEach((c) => { c.onclick = () => { $("desc").value = c.textContent; }; });
 
+
+// ---------- view editor: the view cube, the drawings on its faces, their parts ----------
+// Faces in BoxGeometry material order (+x, -x, +y, -y, +z, -z). The cube's front (+z) faces
+// the viewer, so each face shows its drawing as seen from outside: the right face's image
+// right is the back, the top face's image up is the back, as in the pipeline's frames.
+const FACES = ["right", "left", "top", "bottom", "front", "back"];
+const FACE_VIEW = { front: "front", back: "front", right: "side", left: "side", top: "top", bottom: "top" };
+const OPP = { front: "back", back: "front", right: "left", left: "right", top: "bottom", bottom: "top" };
+const ed = { run: null, drawings: [], faces: {}, selFace: "front", sel: null, imgCache: new Map(), need: [] };
+
+const cubeCanvas = $("cube");
+const cubeRenderer = new THREE.WebGLRenderer({ canvas: cubeCanvas, antialias: true, alpha: true });
+cubeRenderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+const cubeScene = new THREE.Scene();
+const cubeCam = new THREE.PerspectiveCamera(32, 1, 0.1, 50);
+cubeCam.position.set(2.75, 2.25, 3.55);
+const cubeControls = new OrbitControls(cubeCam, cubeCanvas);
+cubeControls.enableZoom = false; cubeControls.enablePan = false; cubeControls.enableDamping = true;
+const cube = new THREE.Mesh(new THREE.BoxGeometry(1.4, 1.4, 1.4), FACES.map(() => new THREE.MeshBasicMaterial()));
+cubeScene.add(cube);
+cubeScene.add(new THREE.LineSegments(new THREE.EdgesGeometry(cube.geometry), new THREE.LineBasicMaterial({ color: 0x8b93a1 })));
+
+// where the camera goes to show a face: straight at it, a little from above and the side
+const FACE_DIR = { front: [0.55, 0.5, 1], back: [-0.55, 0.5, -1], right: [1, 0.5, -0.55], left: [-1, 0.5, 0.55],
+                   top: [0.35, 1, 0.75], bottom: [0.35, -1, 0.75] };
+let cubeAim = null;
+function aimCube(face) {
+  cubeAim = new THREE.Vector3(...FACE_DIR[face]).normalize().multiplyScalar(cubeCam.position.length());
+}
+
+function sizeCube() {
+  const w = cubeCanvas.clientWidth || 300;
+  cubeRenderer.setSize(w, w, false);
+  cubeCam.aspect = 1; cubeCam.updateProjectionMatrix();
+}
+
+// Drawings are F13 output shown inline: keep only drawing elements, no scripts or handlers.
+function sanitize(svgText) {
+  const doc = new DOMParser().parseFromString(svgText, "image/svg+xml");
+  const root = doc.documentElement;
+  if (root.nodeName !== "svg" || doc.querySelector("parsererror")) throw new Error("not an SVG");
+  root.querySelectorAll("script, foreignObject, iframe, object, embed, image, use").forEach((e) => e.remove());
+  for (const el of [root, ...root.querySelectorAll("*")])
+    for (const a of [...el.attributes]) if (/^on/i.test(a.name) || /javascript:/i.test(a.value)) el.removeAttribute(a.name);
+  return root;
+}
+
+function partsOf(root) {
+  return [...root.querySelectorAll('g[id^="component"]')].map((g) => {
+    const w = document.createTreeWalker(g, NodeFilter.SHOW_COMMENT);
+    const c = w.nextNode();
+    return { id: g.id, name: (c && c.nodeValue.trim()) || g.id };
+  });
+}
+
+// the drawing as it will be built: removed parts taken out, sized for an <img>
+function cleanedSvg(d) {
+  const root = sanitize(d.text);
+  for (const id of d.drop) root.querySelector(`g[id="${CSS.escape(id)}"]`)?.remove();
+  const vb = (root.getAttribute("viewBox") || "0 0 1024 1024").split(/[ ,]+/).map(Number);
+  root.setAttribute("width", vb[2]); root.setAttribute("height", vb[3]);
+  return new XMLSerializer().serializeToString(root);
+}
+
+function drawingImage(d) {
+  const key = d.src + "|" + d.rev + "|" + [...d.drop].sort().join(",");
+  if (!ed.imgCache.has(key)) {
+    ed.imgCache.set(key, new Promise((ok, bad) => {
+      const img = new Image();
+      img.onload = () => ok(img);
+      img.onerror = bad;
+      img.src = URL.createObjectURL(new Blob([cleanedSvg(d)], { type: "image/svg+xml" }));
+    }));
+  }
+  return ed.imgCache.get(key);
+}
+
+async function faceTexture(face) {
+  const c = document.createElement("canvas");
+  c.width = c.height = 512;
+  const g = c.getContext("2d");
+  const d = ed.drawings.find((x) => x.src === ed.faces[face]);
+  g.fillStyle = d ? "#ffffff" : "#1d222b";
+  g.fillRect(0, 0, 512, 512);
+  if (d) {
+    try {
+      const img = await drawingImage(d);
+      const k = Math.min(440 / img.width, 400 / img.height);
+      g.drawImage(img, (512 - img.width * k) / 2, 76 + (400 - img.height * k) / 2, img.width * k, img.height * k);
+    } catch { /* a broken drawing leaves the face white */ }
+  }
+  g.font = "600 40px system-ui, sans-serif";
+  g.fillStyle = d ? "#5a6272" : "#8b93a1";
+  g.fillText(face.toUpperCase(), 24, 56);
+  if (!d) {
+    g.font = "28px system-ui, sans-serif";
+    g.fillText(ed.need.includes(face) || ed.need.includes(OPP[face]) ? "needs a drawing" : "empty", 24, 280);
+  }
+  if (face === ed.selFace) {
+    g.strokeStyle = "#ff7a45"; g.lineWidth = 22; g.strokeRect(11, 11, 490, 490);
+  }
+  const t = new THREE.CanvasTexture(c);
+  t.colorSpace = THREE.SRGBColorSpace;
+  return t;
+}
+
+async function refreshCube() {
+  const tex = await Promise.all(FACES.map(faceTexture));
+  tex.forEach((t, i) => { cube.material[i].map?.dispose(); cube.material[i].map = t; cube.material[i].needsUpdate = true; });
+}
+
+function requiredFaces(sym, appendage) {
+  // one face of each pair is needed; listed as the usual face of the pair
+  return { axisymmetric: ["front"], prismatic: ["top"], mirror: appendage ? ["front", "top"] : ["front", "right", "top"],
+           free: ["front", "right", "top"] }[sym] || [];
+}
+
+async function openEditor() {
+  if (!state.id) return;
+  document.body.classList.add("editing");
+  edMsg("loading the drawings…");
+  const data = await (await fetch(`/api/runs/${state.id}/drawings`)).json();
+  const texts = await Promise.all(data.drawings.map((d) => fetch(d.url).then((r) => r.text())));
+  ed.run = state.id;
+  ed.drawings = data.drawings.map((d, i) => ({ ...d, text: texts[i], original: texts[i], drop: new Set(d.drop), rev: 0, edited: false }));
+  ed.faces = { ...data.faces };
+  ed.need = requiredFaces(data.symmetry, data.appendage);
+  ed.symmetry = data.symmetry;
+  ed.selFace = "front";
+  ed.sel = ed.faces.front || ed.drawings[0]?.src || null;
+  $("edpics").innerHTML = data.pictures.map((p) => `<figure><img src="${p.url}" alt=""><figcaption>${esc(p.label)}</figcaption></figure>`).join("");
+  sizeCube();
+  edMsg(`${data.symmetry}${data.appendage ? ` with a ${esc(data.appendage)}` : ""}: needs ${ed.need.map((f) => `${f}/${OPP[f]}`).join(", ")}`);
+  renderEditor();
+}
+
+function edMsg(t, err = false) { $("edmsg").innerHTML = t; $("edmsg").className = err ? "err" : ""; }
+
+function renderEditor() {
+  $("facebar").innerHTML = ["front", "right", "top", "back", "left", "bottom"].map((f) =>
+    `<button class="ghost${ed.faces[f] ? " has" : ""}${f === ed.selFace ? " on" : ""}${ed.need.includes(f) ? " req" : ""}" data-face="${f}">${f}</button>`).join("");
+  const d = ed.drawings.find((x) => x.src === ed.faces[ed.selFace]);
+  $("faceinfo").innerHTML = `<div><b>${ed.selFace}</b> face → the ${FACE_VIEW[ed.selFace]} view` +
+    (["back", "left", "bottom"].includes(ed.selFace) ? ` (mirrored onto it)` : "") + `</div>` +
+    `<div>${d ? `Drawing: <b>${esc(d.label)}</b>${d.edited ? " (source edited)" : ""}` : "No drawing on this face."}</div>` +
+    `<div class="links">${d ? `<button data-act="clear">Clear this face</button>` : ""}` +
+    (ed.faces[OPP[ed.selFace]] ? `<button data-act="swap">Move the ${OPP[ed.selFace]} face's drawing here</button>` : "") + `</div>` +
+    `<div style="margin-top:8px">Drag the cube to turn it; click a face to pick it. Back, left and bottom are mirrored onto front, right and top.</div>`;
+  $("selFaceName").textContent = ed.selFace;
+  $("drawings").innerHTML = ed.drawings.map((x) => {
+    const on = Object.entries(ed.faces).filter(([, s]) => s === x.src).map(([f]) => f);
+    return `<div class="dcard${x.src === ed.sel ? " sel" : ""}" data-src="${esc(x.src)}"><img src="${x.url}" alt="">` +
+      `<div>${esc(x.label)}${x.edited ? " · edited" : ""}${x.drop.size ? ` · ${x.drop.size} part${x.drop.size > 1 ? "s" : ""} off` : ""}</div>` +
+      (on.length ? `<div class="on">on: ${on.join(", ")}</div>` : "") + `</div>`;
+  }).join("");
+  renderParts();
+  refreshCube();
+}
+
+function renderParts() {
+  const d = ed.drawings.find((x) => x.src === ed.sel);
+  $("partsTitle").textContent = d ? d.label : "–";
+  if (!d) { $("partsvg").innerHTML = ""; $("partlist").innerHTML = ""; return; }
+  let root;
+  try { root = sanitize(d.text); } catch { $("partsvg").textContent = "This SVG does not parse."; return; }
+  const parts = partsOf(root);
+  for (const p of parts) root.querySelector(`g[id="${CSS.escape(p.id)}"]`).classList.toggle("off", d.drop.has(p.id));
+  root.removeAttribute("width"); root.removeAttribute("height");
+  $("partsvg").replaceChildren(root);
+  const byRule = new Set(d.parts.filter((p) => p.dropped).map((p) => p.id));
+  $("partlist").innerHTML = parts.length ? parts.map((p) =>
+    `<li data-id="${esc(p.id)}" class="${d.drop.has(p.id) ? "off" : ""}"><input type="checkbox"${d.drop.has(p.id) ? "" : " checked"}>` +
+    `<span>${esc(p.name)}</span><small>${byRule.has(p.id) ? "dropped by name · " : ""}${esc(p.id)}</small></li>`).join("")
+    : `<li>No named parts in this drawing: edit the source to remove shapes.</li>`;
+  if (!$("srcbox").open || $("svgsrc").dataset.src !== d.src) { $("svgsrc").value = d.text; $("svgsrc").dataset.src = d.src; }
+}
+
+function togglePart(id) {
+  const d = ed.drawings.find((x) => x.src === ed.sel);
+  if (!d) return;
+  d.drop.has(id) ? d.drop.delete(id) : d.drop.add(id);
+  renderEditor();
+}
+
+function highlight(id, on) {
+  $("partsvg").querySelector(`g[id="${CSS.escape(id)}"]`)?.classList.toggle("hl", on);
+  $("partlist").querySelector(`li[data-id="${CSS.escape(id)}"]`)?.classList.toggle("hl", on);
+}
+
+$("editBtn").onclick = openEditor;
+$("edClose").onclick = () => document.body.classList.remove("editing");
+$("facebar").onclick = (e) => {
+  const f = e.target.closest("button[data-face]")?.dataset.face;
+  if (f) { ed.selFace = f; if (ed.faces[f]) ed.sel = ed.faces[f]; aimCube(f); renderEditor(); }
+};
+$("faceinfo").onclick = (e) => {
+  const act = e.target.closest("button[data-act]")?.dataset.act;
+  if (act === "clear") delete ed.faces[ed.selFace];
+  if (act === "swap") { ed.faces[ed.selFace] = ed.faces[OPP[ed.selFace]]; delete ed.faces[OPP[ed.selFace]]; }
+  if (act) renderEditor();
+};
+$("drawings").onclick = (e) => {
+  const src = e.target.closest(".dcard")?.dataset.src;
+  if (!src) return;
+  ed.faces[ed.selFace] = src;
+  delete ed.faces[OPP[ed.selFace]]; // a face and its opposite give the same view: one of them
+  ed.sel = src;
+  renderEditor();
+};
+$("partsvg").addEventListener("click", (e) => {
+  const g = e.target.closest('g[id^="component"]');
+  if (g) togglePart(g.id);
+});
+$("partsvg").addEventListener("pointerover", (e) => { const g = e.target.closest('g[id^="component"]'); if (g) highlight(g.id, true); });
+$("partsvg").addEventListener("pointerout", (e) => { const g = e.target.closest('g[id^="component"]'); if (g) highlight(g.id, false); });
+$("partlist").addEventListener("click", (e) => { const li = e.target.closest("li[data-id]"); if (li) togglePart(li.dataset.id); });
+$("partlist").addEventListener("pointerover", (e) => { const li = e.target.closest("li[data-id]"); if (li) highlight(li.dataset.id, true); });
+$("partlist").addEventListener("pointerout", (e) => { const li = e.target.closest("li[data-id]"); if (li) highlight(li.dataset.id, false); });
+$("svgApply").onclick = () => {
+  const d = ed.drawings.find((x) => x.src === ed.sel);
+  if (!d) return;
+  try { sanitize($("svgsrc").value); } catch { edMsg("That SVG does not parse; nothing changed.", true); return; }
+  d.text = $("svgsrc").value; d.edited = d.text !== d.original; d.rev++;
+  const ids = new Set(partsOf(sanitize(d.text)).map((p) => p.id));
+  d.drop = new Set([...d.drop].filter((id) => ids.has(id)));
+  edMsg("SVG source applied.");
+  renderEditor();
+};
+$("svgReset").onclick = () => {
+  const d = ed.drawings.find((x) => x.src === ed.sel);
+  if (!d) return;
+  d.text = d.original; d.edited = false; d.rev++;
+  $("svgsrc").value = d.text;
+  renderEditor();
+};
+
+// a click (not a drag) on the cube picks the face under the pointer
+let cubeDown = null;
+cubeCanvas.addEventListener("pointerdown", (e) => { cubeDown = [e.clientX, e.clientY]; cubeAim = null; });
+cubeCanvas.addEventListener("pointerup", (e) => {
+  if (!cubeDown || Math.hypot(e.clientX - cubeDown[0], e.clientY - cubeDown[1]) > 4) return;
+  const r = cubeCanvas.getBoundingClientRect();
+  const m = new THREE.Vector2(((e.clientX - r.left) / r.width) * 2 - 1, -((e.clientY - r.top) / r.height) * 2 + 1);
+  const rc = new THREE.Raycaster();
+  rc.setFromCamera(m, cubeCam);
+  const hit = rc.intersectObject(cube)[0];
+  if (!hit) return;
+  ed.selFace = FACES[hit.face.materialIndex];
+  if (ed.faces[ed.selFace]) ed.sel = ed.faces[ed.selFace];
+  renderEditor();
+});
+
+$("rebuild").onclick = async () => {
+  const faces = Object.entries(ed.faces).map(([face, src]) => {
+    const d = ed.drawings.find((x) => x.src === src);
+    return d.edited ? { face, svg: d.text, drop: [...d.drop] } : { face, src, drop: [...d.drop] };
+  });
+  $("rebuild").disabled = true;
+  try {
+    const r = await fetch(`/api/runs/${ed.run}/rebuild`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ faces }) });
+    if (!r.ok) { const j = await r.json().catch(() => ({})); edMsg(esc(typeof j.detail === "string" ? j.detail : JSON.stringify(j.detail || r.statusText)), true); return; }
+    const { id } = await r.json();
+    document.body.classList.remove("editing");
+    $("log").innerHTML = "";
+    log("rebuilding from your edited views");
+    await follow(id, { reference: false });
+  } catch (err) {
+    edMsg(esc(String(err)), true);
+  } finally {
+    $("rebuild").disabled = false;
+  }
+};
+addEventListener("resize", () => { if (document.body.classList.contains("editing")) sizeCube(); });
+
 // ---------- loop ----------
 function tick(now) {
   if (state.buildAnim) {
@@ -480,6 +758,14 @@ function tick(now) {
   if (state.man) layoutPlates(now);
   controls.update();
   renderer.render(scene, camera);
+  if (document.body.classList.contains("editing")) {
+    if (cubeAim) {  // glide toward the picked face; a drag takes over
+      cubeCam.position.lerp(cubeAim, 0.12);
+      if (cubeCam.position.distanceTo(cubeAim) < 0.01) cubeAim = null;
+    }
+    cubeControls.update();
+    cubeRenderer.render(cubeScene, cubeCam);
+  }
   requestAnimationFrame(tick);
 }
 requestAnimationFrame(tick);

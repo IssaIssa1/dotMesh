@@ -23,6 +23,29 @@ Each run writes `runs/<id>/`: `spec.json`, the drawings in `views/`, `masks/`, `
 
 Tests: `.venv/bin/python -m pytest -q tests`
 
+## Photo to views to solid
+
+With a photo (`--image my_mug.jpg`, or drop one in the web app), Gemini's image model
+(`GEMINI_IMAGE_MODEL`, default `gemini-nano-banana-2.1`) redraws the photographed object
+from each view the solid needs: a level front elevation, a plan from straight above, and so
+on, on white (`runs/<id>/generated/`). Espresso traces each generated picture into an SVG,
+so every view comes from your object; Espresso alone draws a photo from the photo's own
+viewpoint and cannot give the other views. If a traced view fails a gate, the view is drawn
+from words instead.
+
+A mirror object with an appendage and a round body (a mug) gets a revolved body plus the
+appendage taken from the visual hull, so the body stays round where it tapers.
+
+## Fix the views
+
+**Edit views and parts** (right panel) opens the view cube. Each face shows the drawing
+used for that view. Click a face (or its button), then click any drawing of the run to put
+it there; back, left and bottom are mirrored onto front, right and top. Below, click a part
+of the selected drawing to remove it or bring it back, for example the white oval Espresso
+draws on top of an empty mug (`interior`): removed, the mug stays open; kept, it becomes a
+layer on top. The SVG source can be edited too. **Rebuild** makes a new run from these views
+without calling Espresso (`POST /api/runs/<id>/rebuild`).
+
 ## How it works
 
 1. **Plan**: Gemini writes a shape spec: object phrase, symmetry class, size, wall, layer height.

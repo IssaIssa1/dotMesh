@@ -73,11 +73,40 @@ def _part_name(g: ET.Element) -> str | None:
     return None
 
 
-def prepare_svg(svg: str) -> tuple[str, list[str], list[str], tuple[float, float]]:
+def _parse(svg: str) -> ET.Element:
+    return ET.fromstring(svg, parser=ET.XMLParser(target=ET.TreeBuilder(insert_comments=True)))
+
+
+def list_parts(svg: str) -> list[dict]:
+    """The drawing's parts (Espresso's <g id="component-N"><!--name-->), in drawing order,
+    with whether the name rule drops them by default."""
+    out = []
+    for g in _parse(svg).iter(f"{{{SVG_NS}}}g"):
+        gid = g.get("id") or ""
+        if gid.startswith("component"):
+            name = _part_name(g) or gid
+            out.append({"id": gid, "name": name, "dropped": bool(DROP_PART.search(name))})
+    return out
+
+
+def remove_parts(svg: str, ids: set[str]) -> tuple[str, list[str]]:
+    """The drawing without the parts the user removed (colours kept, for showing it), and
+    the removed parts' names."""
+    root = _parse(svg)
+    parent = {c: p for p in root.iter() for c in p}
+    names = []
+    for g in list(root.iter(f"{{{SVG_NS}}}g")):
+        if (g.get("id") or "") in ids and g in parent:
+            names.append(_part_name(g) or g.get("id"))
+            parent[g].remove(g)
+    return ET.tostring(root, encoding="unicode"), names
+
+
+def prepare_svg(svg: str, name_rule: bool = True) -> tuple[str, list[str], list[str], tuple[float, float]]:
     """Return a black-on-transparent SVG of only the solid parts, the part names kept and
-    dropped, and the viewBox size."""
-    parser = ET.XMLParser(target=ET.TreeBuilder(insert_comments=True))
-    root = ET.fromstring(svg, parser=parser)
+    dropped, and the viewBox size. name_rule=False keeps every part: the user chose which
+    parts to remove (remove_parts) and overrides the name rule."""
+    root = _parse(svg)
     vb = [float(x) for x in re.split(r"[ ,]+", (root.get("viewBox") or "").strip()) if x] or \
         [0, 0, _num(root.get("width"), 1024), _num(root.get("height"), 1024)]
     vw, vh = vb[2], vb[3]
@@ -95,7 +124,7 @@ def prepare_svg(svg: str) -> tuple[str, list[str], list[str], tuple[float, float
         if not (g.get("id") or "").startswith("component"):
             continue
         name = _part_name(g) or g.get("id")
-        if DROP_PART.search(name or ""):
+        if name_rule and DROP_PART.search(name or ""):
             dropped.append(name)
             remove(g)
         else:
@@ -148,10 +177,10 @@ def render_png(svg: str, long_side: int = LONG_SIDE_PX, background: str | None =
     return bytes(resvg_py.svg_to_bytes(svg_string=svg, background=background, **kw))
 
 
-def extract(svg: str, view: str = "front") -> Silhouette:
+def extract(svg: str, view: str = "front", name_rule: bool = True) -> Silhouette:
     gates: dict = {}
     try:
-        clean, kept, dropped, _ = prepare_svg(svg)
+        clean, kept, dropped, _ = prepare_svg(svg, name_rule)
         png = render_png(clean, background="#ffffff")
         img = np.asarray(Image.open(io.BytesIO(png)).convert("L"))
         gates["G1_renders"] = {"pass": True}

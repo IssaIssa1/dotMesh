@@ -17,7 +17,9 @@ from pydantic import BaseModel, Field, model_validator
 
 from .config import ROOT, get_settings
 from .espresso import reference_image
-from .pipeline import NeedsInput, new_run_dir, run
+from .pipeline import FACE_OF_VIEW, FaceEdit, NeedsInput, faces_by_view, new_run_dir, rebuild, run
+from .spec import ShapeSpec
+from .vision import silhouette
 
 settings = get_settings()
 settings.runs_dir.mkdir(parents=True, exist_ok=True)
@@ -181,6 +183,103 @@ async def run_calls(run_id: str):
         "spec": spec,
         "calls": ordered,
     }
+
+
+def _result(d: Path) -> dict:
+    f = d / "result.json"
+    return json.loads(f.read_text()) if f.exists() else {}
+
+
+def _svg_src(src: str) -> str:
+    """A drawing named as "<run>/views/<file>.svg", read from inside the runs folder only."""
+    p = (settings.runs_dir / src).resolve()
+    if settings.runs_dir.resolve() not in p.parents or p.suffix != ".svg" or not p.is_file():
+        raise HTTPException(400, f"no such drawing: {src}")
+    return p.read_text()
+
+
+@app.get("/api/runs/{run_id}/drawings")
+async def run_drawings(run_id: str):
+    """Every drawing of a run (each view's candidates from Espresso, plus the user's own
+    edits when this run is an edit), its parts with what the name rule drops, and which
+    drawing sits on which face of the view cube."""
+    d = _run_dir(run_id)
+    res = _result(d)
+    root = res.get("edited_from_root") or run_id
+    rres = _result(_run_dir(root))
+    items: list[dict] = []
+
+    def add(run: str, rel: str, view: str, label: str, drop: list[str] | None = None) -> str:
+        src = f"{run}/{rel}"
+        if any(i["src"] == src for i in items):
+            return src
+        try:
+            parts = silhouette.list_parts(_svg_src(src))
+        except Exception:  # noqa: BLE001 - a drawing that does not parse is still listed
+            parts = []
+        items.append({"src": src, "url": f"/runs/{src}", "view": view, "label": label, "parts": parts,
+                      "drop": drop if drop is not None else [p["id"] for p in parts if p["dropped"]]})
+        return src
+
+    for view, cands in (rres.get("candidates") or {}).items():
+        for c in cands:
+            add(root, c["svg"], view, f"{view} · {c.get('label') or 'wording ' + str(c['index'] + 1)}")
+    faces: dict[str, str] = {}
+    if res.get("faces"):
+        for face, info in res["faces"].items():
+            faces[face] = add(run_id, info["source_svg"], info["view"], f"your edit ({face} face)", info.get("drop"))
+    else:
+        for view, info in (res.get("views") or {}).items():
+            faces[FACE_OF_VIEW[view]] = add(run_id, info["svg"], view, f"{view} · used")
+    assets = res.get("assets_from") or run_id
+    pictures = []
+    if res.get("reference_image"):
+        pictures.append({"label": "your photo", "url": f"/runs/{assets}/{res['reference_image']}"})
+    for v, rel in (res.get("generated_views") or {}).items():
+        pictures.append({"label": f"generated {v} view", "url": f"/runs/{assets}/{rel}"})
+    spec = res.get("spec") or {}
+    return {"run": run_id, "symmetry": spec.get("symmetry"), "appendage": spec.get("appendage"),
+            "drawings": items, "faces": faces, "pictures": pictures}
+
+
+class FaceIn(BaseModel):
+    face: str
+    src: str | None = None             # a drawing of the run, as listed by /drawings
+    svg: str | None = Field(default=None, max_length=4_000_000)  # or the SVG text, edited
+    drop: list[str] = Field(default_factory=list, max_length=500)  # component ids to remove
+
+
+class RebuildRequest(BaseModel):
+    faces: list[FaceIn] = Field(min_length=1, max_length=6)
+
+
+@app.post("/api/runs/{run_id}/rebuild")
+async def rebuild_run(run_id: str, req: RebuildRequest):
+    d = _run_dir(run_id)
+    if not (d / "spec.json").exists():
+        raise HTTPException(400, "that run has no spec to rebuild from")
+    faces = []
+    for f in req.faces:
+        if not f.svg and not f.src:
+            raise HTTPException(400, f"the {f.face} face has no drawing")
+        faces.append(FaceEdit(f.face, f.svg or _svg_src(f.src), f.drop, f.src or "edited SVG"))
+    spec = ShapeSpec(**json.loads((d / "spec.json").read_text()))
+    try:
+        faces_by_view(spec, faces)
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from e
+    res = _result(d)
+    rd = new_run_dir(settings, f"{res.get('description') or spec.object_phrase} edited")
+    (rd / "status.json").write_text(json.dumps({"stage": "queued", "message": "starting", "events": []}))
+
+    async def job():
+        try:
+            await asyncio.to_thread(rebuild, run_id, faces, run_dir=rd)
+        except Exception:  # noqa: BLE001 - status.json already holds the error
+            pass
+
+    _tasks[rd.name] = asyncio.create_task(job())
+    return {"id": rd.name}
 
 
 @app.get("/api/runs/{run_id}/slices.zip")
