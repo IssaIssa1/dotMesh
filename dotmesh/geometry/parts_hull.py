@@ -81,6 +81,27 @@ def _fit(pairs: list[tuple[float, float]], base: float, span_px: float) -> tuple
     return base, float(np.mean(mm - base * px)), "placed"
 
 
+def _robust(pairs: dict[str, list[tuple[float, float]]], base: float, span_px: float, span_mm: float
+            ) -> tuple[tuple[float, float, str] | None, list[str], list[str]]:
+    """_fit over the colours shared by two views, leaving out the colour that lines up
+    worst while it is off by more than 6 % of the view: one part painted on the wrong
+    object (or drawn very differently in the two views) must not drag the whole view.
+    Returns the fit, the colours used and the colours left out."""
+    used = [c for c in pairs if pairs[c]]
+    left_out: list[str] = []
+    while True:
+        fit = _fit([pq for c in used for pq in pairs[c]], base, span_px)
+        if fit is None or len(used) < 2:
+            return fit, used, left_out
+        s, b, _ = fit
+        err = {c: max(abs(s * px + b - mm) for px, mm in pairs[c]) for c in used}
+        worst = max(err, key=err.get)
+        if err[worst] <= 0.06 * span_mm:
+            return fit, used, left_out
+        used.remove(worst)
+        left_out.append(worst)
+
+
 def _shared(a: PartView, b: PartView) -> list[str]:
     return [c for c in a.parts if c != REST and c in b.parts and a.parts[c].any() and b.parts[c].any()]
 
@@ -106,13 +127,14 @@ def register(views: dict[str, PartView], H: float) -> tuple[dict[str, Frame], li
     if "side" in views:
         sd = views["side"]
         sh, sw = sd.whole.shape
-        cols = _shared(f, sd)
-        pairs = []
-        for c in cols:
+        pairs = {}
+        for c in _shared(f, sd):
             (r0, r1), (q0, q1) = _rows(sd.parts[c]), _rows(f.parts[c])
-            pairs += [(r0, z_of(q0)), (r1, z_of(q1))]
+            pairs[c] = [(r0, z_of(q0)), (r1, z_of(q1))]
         base = -H / sh
-        fit = _fit(pairs, base, sh)
+        fit, cols, out = _robust(pairs, base, sh, H)
+        if out:
+            notes.append(f"{', '.join(out)} not used to place the side view: it does not line up with the front")
         if fit:
             sv, bv, how = fit
             notes.append(f"side view {how} by {len(cols)} shared object(s): {', '.join(cols)}")
@@ -123,14 +145,15 @@ def register(views: dict[str, PartView], H: float) -> tuple[dict[str, Frame], li
     if "top" in views:
         t = views["top"]
         th, tw = t.whole.shape
-        cols = _shared(f, t)
-        pairs = []
-        for c in cols:
+        pairs = {}
+        for c in _shared(f, t):
             (c0, c1), (q0, q1) = _cols(t.parts[c]), _cols(f.parts[c])
-            pairs += [(c0, x_of(q0)), (c1, x_of(q1))]
+            pairs[c] = [(c0, x_of(q0)), (c1, x_of(q1))]
         fc0, fc1 = _cols(f.whole)
         base = (x_of(fc1) - x_of(fc0)) / tw
-        fit = _fit(pairs, base, tw)
+        fit, cols, out = _robust(pairs, base, tw, x_of(fc1) - x_of(fc0))
+        if out:
+            notes.append(f"{', '.join(out)} not used to place the top view: it does not line up with the front")
         if fit:
             su, bu, how = fit
             notes.append(f"top view {how} on the front by {len(cols)} shared object(s): {', '.join(cols)}")
@@ -140,14 +163,16 @@ def register(views: dict[str, PartView], H: float) -> tuple[dict[str, Frame], li
         bv = su * th / 2  # centred on Y = 0 until a colour shared with the side places it
         if "side" in views:
             sd, S = views["side"], fr["side"]
-            cols = _shared(t, sd)
-            if cols:
-                # image up in the top view is +Y (the back); in the side view +Y is image right
-                ys = []
-                for c in cols:
-                    (r0, r1), (c0, c1) = _rows(t.parts[c]), _cols(sd.parts[c])
-                    ys += [(S.su * c1 + S.bu) - sv * r0, (S.su * c0 + S.bu) - sv * r1]
-                bv = float(np.mean(ys))
+            # image up in the top view is +Y (the back); in the side view +Y is image right
+            pairs = {}
+            for c in _shared(t, sd):
+                (r0, r1), (c0, c1) = _rows(t.parts[c]), _cols(sd.parts[c])
+                pairs[c] = [(r0, S.su * c1 + S.bu), (r1, S.su * c0 + S.bu)]
+            fit, cols, out = _robust(pairs, sv, 10 * th, abs(sv) * th)  # offset only: scale kept
+            if out:
+                notes.append(f"{', '.join(out)} not used to place the top view on the side: it does not line up")
+            if fit:
+                bv = fit[1]
                 notes.append(f"top view placed on the side by {len(cols)} shared object(s): {', '.join(cols)}")
         fr["top"] = Frame(su, bu, sv, bv)
     return fr, notes
@@ -181,15 +206,70 @@ class PartsHull:
 
 
 def _grown(views: dict[str, PartView]) -> dict[str, PartView]:
-    """Each painted part grown by a few pixels, inside the drawing's outline: neighbouring
-    objects (a leg under a top) then overlap instead of only touching, and join into one
-    body. Registration uses the parts as drawn."""
+    """Each painted part grown by 2 % of the drawing, inside the drawing's outline: it can
+    only grow into the parts it touches (a leg up into the seat), never into empty space.
+    Neighbouring objects then overlap and join into one body even when two views disagree
+    a little on where they meet (a seat drawn thinner in the side view than in the front).
+    Registration uses the parts as drawn."""
     out = {}
     for v, pv in views.items():
-        k = max(2, round(0.006 * max(pv.whole.shape)))
+        k = max(2, round(0.02 * max(pv.whole.shape)))
         out[v] = PartView(pv.whole, {c: ndimage.binary_dilation(m, iterations=k) & pv.whole
                                      for c, m in pv.parts.items()})
     return out
+
+
+def _coverage(m: Manifold, v: str, cs: CrossSection) -> float:
+    """Share of a painted part's outline that the built object fills, seen from view v."""
+    a = cs.area()
+    return float((hull.project(m, v) ^ cs).area() / a) if a > 0 else 1.0
+
+
+def _object(g: str, shown: list[str], views: dict[str, PartView], frames: dict[str, Frame],
+            whole: dict[str, CrossSection], ground: Manifold) -> tuple[Manifold, list[str]]:
+    """One painted object: its own outline in each view it is painted in, the whole outline
+    elsewhere. Drawings from different sources rarely agree exactly (a bentwood leg in the
+    front view, only its knuckle in the top view), and a strict intersection then wipes the
+    object out. So while the object fills under 70 % of its own outline in some painted
+    view, one constraint is loosened, the one that helps most: a painted view falls back to
+    its whole outline, or, while the paint still pins the object in two views, a view it is
+    not painted in stops bounding it at all (two views bound all three axes)."""
+    own = {v: section(views[v].parts[g], frames[v]) for v in shown}
+    state = {v: ("own" if v in shown else "whole") for v in views}
+
+    def carve(st: dict[str, str]) -> Manifold:
+        m = ground
+        for v, k in st.items():
+            if k != "none":
+                m = m ^ _prism(own[v] if k == "own" else whole[v], v)
+        return m
+
+    def score(m: Manifold) -> float:
+        return min(_coverage(m, v, own[v]) for v in shown)
+
+    m = carve(state)
+    changes: list[str] = []
+    while score(m) < 0.7:
+        options = []
+        n_own = sum(k == "own" for k in state.values())
+        n_bound = sum(k != "none" for k in state.values())
+        for v, k in state.items():
+            if k == "own" and n_own > 1:
+                options.append((v, "whole"))
+            elif k == "whole" and n_own >= 2 and n_bound > 2:
+                options.append((v, "none"))
+        if not options:
+            break
+        best = None
+        for v, k in options:
+            trial = carve({**state, v: k})
+            sc = score(trial)
+            if best is None or sc > best[0]:
+                best = (sc, v, k, trial)
+        _, v, k, m = best
+        state[v] = k
+        changes.append(f"{v} {'outline as a whole' if k == 'whole' else 'not used'}")
+    return m, changes
 
 
 def build(views: dict[str, PartView], H: float) -> PartsHull:
@@ -213,9 +293,9 @@ def build(views: dict[str, PartView], H: float) -> PartsHull:
             if dropped:
                 notes.append(f"dropped {dropped} small unpainted fragment(s)")
         else:
-            m = ground
-            for v, pv in views.items():
-                m = m ^ _prism(section(pv.parts[g], frames[v]) if v in shown else whole[v], v)
+            m, relaxed = _object(g, shown, views, frames, whole, ground)
+            if relaxed:
+                notes.append(f"object {g} did not agree across the views, loosened: {'; '.join(relaxed)}")
         objects[g] = {"views": shown, "volume_mm3": round(m.volume(), 1)}
         if m.is_empty():
             notes.append(f"object {g}: its outlines do not overlap, nothing built")
@@ -233,8 +313,15 @@ def build(views: dict[str, PartView], H: float) -> PartsHull:
     if len(parts) > 1:
         total = sum(p.volume() for p in parts)
         solid = Manifold.compose([p for p in parts if p.volume() > 1e-6 * total])
-    if len(solid.decompose()) > 1:
-        notes.append(f"the objects form {len(solid.decompose())} separate bodies: they do not touch in the drawings")
+    pieces = solid.decompose()
+    if len(pieces) > 1:
+        total = sum(p.volume() for p in pieces)
+        keep = [p for p in pieces if p.volume() >= 0.005 * total]
+        if len(keep) < len(pieces):
+            notes.append(f"dropped {len(pieces) - len(keep)} loose crumb(s) under 0.5 % of the volume")
+            solid = Manifold.compose(keep)
+        if len(keep) > 1:
+            notes.append(f"the objects form {len(keep)} separate bodies: they do not touch in the drawings")
     ious = {v: round(hull.reprojection_iou(solid, v, whole[v]), 3) for v in views}
     gates = {"G9_reprojection": {"pass": min(ious.values()) >= 0.85, **ious}}
     x0, y0, _, x1, y1, _ = solid.bounding_box()

@@ -500,12 +500,13 @@ def faces_by_view(spec: ShapeSpec, faces: list[FaceEdit]) -> dict[str, list[Face
 
 
 def _combine(view: str, items: list[tuple[silhouette.Silhouette, dict[str, np.ndarray]]]
-             ) -> tuple[silhouette.Silhouette, dict[str, np.ndarray]]:
+             ) -> tuple[silhouette.Silhouette, dict[str, np.ndarray], list[str]]:
     """The faces that give one view (front and back, already mirrored onto the front), each
     with its painted parts. The solid can only fill what every face's outline shows, so the
     view is their intersection, each stretched to the first one's frame. A painted object
     takes its own outline where it is painted and the face's whole outline where it is not."""
     h, w = items[0][0].mask.shape
+    conflicts: list[str] = []
 
     def fit(m: np.ndarray) -> np.ndarray:
         if m.shape == (h, w):
@@ -520,6 +521,14 @@ def _combine(view: str, items: list[tuple[silhouette.Silhouette, dict[str, np.nd
     parts = {}
     for c in sorted({c for _, p in items for c in p}):
         m = whole.copy()
+        painted = [fit(p[c]) for _, p in items if c in p]
+        agree = np.logical_and.reduce(painted)
+        if len(painted) > 1 and agree.sum() < 0.3 * min(x.sum() for x in painted):
+            # painted on different parts in the two faces (or the faces are not mirror
+            # images): the primary face (front, right, top come first) wins
+            conflicts.append(c)
+            parts[c] = whole & painted[0]
+            continue
         for sil, p in items:
             m &= fit(p[c]) if c in p else fit(sil.mask)
         parts[c] = m
@@ -530,7 +539,7 @@ def _combine(view: str, items: list[tuple[silhouette.Silhouette, dict[str, np.nd
     first = items[0][0]
     dropped = sorted({n for sil, _ in items for n in sil.dropped})
     return (silhouette.Silhouette(whole, whole, (0, 0, whole.shape[1], whole.shape[0]),
-                                  whole.shape[1] / whole.shape[0], first.parts, dropped, first.gates), parts)
+                                  whole.shape[1] / whole.shape[0], first.parts, dropped, first.gates), parts, conflicts)
 
 
 def _painted(svg: str, sil: silhouette.Silhouette, colors: dict[str, str]) -> dict[str, np.ndarray]:
@@ -581,6 +590,7 @@ def rebuild(parent_id: str, faces: list[FaceEdit], *, run_dir: Path | None = Non
         r.status("plan", f"rebuilding from your edits: {', '.join(f'{fe.face} face' for fe in faces)}")
         sils: dict[str, silhouette.Silhouette] = {}
         painted_views: dict[str, parts_hull.PartView] = {}
+        edit_notes: list[str] = []
         result["views"], result["faces"] = {}, {}
         for view, group in by_view.items():
             per_face = []
@@ -602,7 +612,11 @@ def rebuild(parent_id: str, faces: list[FaceEdit], *, run_dir: Path | None = Non
                                             "source_svg": f"views/{stem}_source.svg", "removed": removed}
                 r.status("draw", f"{view} view from the {fe.face} face"
                          + (f", without {', '.join(removed)}" if removed else ""))
-            sil, parts = _combine(view, per_face)
+            sil, parts, conflicts = _combine(view, per_face)
+            for c in conflicts:
+                if c != parts_hull.REST:
+                    faces_txt = " and ".join(fe.face for fe in group)
+                    edit_notes.append(f"{c} sits on different parts on the {faces_txt} faces: used the {group[0].face} face's")
             Image.fromarray(sil.mask).save(rd / "masks" / f"{view}_edited.png")
             gates = dict(sil.gates)
             gates["G6_aspect"] = _aspect_gate(spec, view, sil)
@@ -631,7 +645,7 @@ def rebuild(parent_id: str, faces: list[FaceEdit], *, run_dir: Path | None = Non
             "status": status, "spec": spec.model_dump(), "mesh": mesh, "volume": volume or None,
             "slices": {"dir": "slices", "manifest": "slices/manifest.json",
                        "layer_count": manifest["layer_count"], "gates": manifest["gates"]},
-            "notes": [f"rebuilt from your edits of {parent_id}"] + notes, "best_effort": best_effort,
+            "notes": [f"rebuilt from your edits of {parent_id}"] + edit_notes + notes, "best_effort": best_effort,
             "seconds": round(time.time() - t0, 1),
         })
         (rd / "result.json").write_text(json.dumps(result, indent=1))

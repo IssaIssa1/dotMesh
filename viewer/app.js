@@ -706,14 +706,76 @@ function renderPaint() {
       at.set(face, [...(at.get(face) || []), names.get(id) || id]);
     }
   }
+  const warns = uses.size ? placementWarnings() : {};
   $("objects").innerHTML = uses.size
     ? [...uses].map(([c, at]) => {
         const views = new Set([...at.keys()].map((f) => FACE_VIEW[f]));
-        return `<div class="${views.size < 2 ? "warn" : ""}"><i style="background:${c}"></i>` +
+        const off = warns[c] || [];
+        return `<div class="${views.size < 2 || off.length ? "warn" : ""}"><i style="background:${c}"></i>` +
           [...at].map(([f, n]) => `${f}: ${esc([...new Set(n)].join(", "))}`).join(" · ") +
-          (views.size < 2 ? " (paint it in another view too, to place it)" : "") + `</div>`;
+          (views.size < 2 ? " (paint it in another view too, to place it)" : "") +
+          off.map((w) => `<div class="warnline">⚠ ${esc(w)}</div>`).join("") + `</div>`;
       }).join("")
     : "No objects painted. Paint the same part the same colour in each view (the seat red everywhere, each leg its own colour): views are then lined up on those parts, and each object is built on its own.";
+}
+
+// Where each painted part sits in its drawing, as fractions of the drawing's kept outline,
+// on the cube's axes: x (left-right), y (front-back), z (up). Back, left and bottom are
+// mirrored as the rebuild mirrors them.
+const FACE_AXES = { front: ["x", "z", false], back: ["x", "z", true], right: ["y", "z", false], left: ["y", "z", true],
+                    top: ["x", "y", false], bottom: ["x", "y", "v"] };
+const measureBox = document.createElement("div");
+measureBox.style.cssText = "position:absolute;left:-10000px;top:0;width:1024px;visibility:hidden";
+document.body.appendChild(measureBox);
+
+function placements(d, face) {
+  let root;
+  try { root = sanitize(d.text); } catch { return {}; }
+  for (const id of d.drop) root.querySelector(`g[id="${CSS.escape(id)}"]`)?.remove();
+  measureBox.replaceChildren(root);
+  const groups = [...root.querySelectorAll('g[id^="component"]')];
+  const boxes = new Map(groups.map((g) => [g.id, g.getBBox()]));
+  const all = [...boxes.values()].filter((b) => b.width || b.height);
+  if (!all.length) return {};
+  const x0 = Math.min(...all.map((b) => b.x)), x1 = Math.max(...all.map((b) => b.x + b.width));
+  const y0 = Math.min(...all.map((b) => b.y)), y1 = Math.max(...all.map((b) => b.y + b.height));
+  const [ha, va, flip] = FACE_AXES[face];
+  const out = {};
+  for (const [id, c] of d.colors) {
+    const b = boxes.get(id);
+    if (!b || d.drop.has(id)) continue;
+    let u = (b.x + b.width / 2 - x0) / (x1 - x0), w = (b.y + b.height / 2 - y0) / (y1 - y0);
+    if (flip === true) u = 1 - u;
+    const v = flip === "v" ? w : 1 - w; // image up is +z or +y; seen from below, image up is -y
+    (out[c] ??= {})[ha] = [...(out[c][ha] || []), u];
+    out[c][va] = [...(out[c][va] || []), v];
+  }
+  measureBox.replaceChildren();
+  return out;
+}
+
+function placementWarnings() {
+  const at = {}; // colour -> axis -> [{face, pos}]
+  for (const [face, src] of Object.entries(ed.faces)) {
+    const d = ed.drawings.find((x) => x.src === src);
+    if (!d || !d.colors.size) continue;
+    for (const [c, axes] of Object.entries(placements(d, face)))
+      for (const [axis, ps] of Object.entries(axes))
+        ((at[c] ??= {})[axis] ??= []).push({ face, pos: ps.reduce((a, b) => a + b, 0) / ps.length });
+  }
+  const warn = {};
+  const word = { x: ["left", "right"], y: ["front", "back"], z: ["bottom", "top"] };
+  for (const [c, axes] of Object.entries(at))
+    for (const [axis, list] of Object.entries(axes))
+      for (let i = 0; i < list.length; i++) for (let j = i + 1; j < list.length; j++) {
+        const a = list[i], b = list[j];
+        if (Math.abs(a.pos - b.pos) > 0.2) {
+          const where = (p) => (p < 0.4 ? word[axis][0] : p > 0.6 ? word[axis][1] : "middle");
+          (warn[c] ??= []).push(`the ${a.face} face puts it ${where(a.pos)} (${Math.round(a.pos * 100)} %), ` +
+            `the ${b.face} face ${where(b.pos)} (${Math.round(b.pos * 100)} %) along ${axis}: is it the same part?`);
+        }
+      }
+  return warn;
 }
 
 $("paintbar").onclick = (e) => {
