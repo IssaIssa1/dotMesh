@@ -31,10 +31,21 @@ Tests: `.venv/bin/python -m pytest -q tests`
 3. **Silhouette**: every part of the SVG is recoloured black and rendered; parts such as rim
    ellipses and shadows are dropped by name; hairline seams between parts are closed.
 4. **Gates**: render, clean background, one object, framing, proportions, mirror symmetry,
-   then a Gemini visual check of the view.
+   then a Gemini visual check of the view. Mirror objects also get cross-view gates: the top
+   view's proportions against front and side (G7), and how much of each drawing survives the
+   other two in the hull (G9).
 5. **Solid**: round objects are revolved from their radius profile; flat-sided objects are
-   extruded from their footprint (manifold3d, always watertight). Hollow objects get an inward
-   offset with open ends as specified.
+   extruded from their footprint (manifold3d, always watertight). Mirror objects are the
+   visual hull of front, side and top: each silhouette is extruded along its line of sight
+   and the three prisms are intersected exactly, so no voxels and no marching cubes. Before
+   that, the views the mirror plane crosses are symmetrised (signed distance averaged with
+   its reflection), drawn base arcs are squared off, and a view drawn facing the wrong way
+   (handle on the left) is mirrored back. Espresso cannot draw an appendage end-on, so for
+   an object with one (a mug's handle) the side view is not drawn: it is the front view's
+   body (the front intersected with its own reflection), and the top view is placed on the
+   front by the body. Hollow objects get an inward offset with open ends
+   as specified; for mirror objects, cavity parts narrower than two walls are left solid,
+   so a handle stays solid.
 6. **Slices**: cut from the final solid, so slices and mesh always agree. 1 SVG unit = 1 mm.
 
 ## Status
@@ -43,7 +54,7 @@ Tests: `.venv/bin/python -m pytest -q tests`
 | --- | --- | --- |
 | Axisymmetric (vase, pawn, bottle) | front | working |
 | Prismatic (gear, cookie cutter, coaster) | top | working |
-| Mirror (mug with handle, chair) | front, side, top | next: visual hull |
+| Mirror (mug with handle, chair) | front, side, top; front, top with an appendage | working (visual hull) |
 | Free (animal, sculpture) | front, side, top | later |
 
 The full plan is in `SVG Slices to 3D Build Plan.md`.

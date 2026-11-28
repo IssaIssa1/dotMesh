@@ -17,12 +17,12 @@ from PIL import Image
 from .config import Settings, get_settings
 from .espresso import prompts as esp_prompts
 from .espresso.client import EspressoClient, EspressoError, KeyExpired, UnsupportedRequest
-from .geometry import export, profile, slicing, solids
+from .geometry import export, hull, profile, slicing, solids
 from .llm.gemini import get_llm
 from .spec import Question, ShapeSpec, default_layer_height
 from .vision import silhouette
 
-SUPPORTED = {"axisymmetric", "prismatic"}
+SUPPORTED = {"axisymmetric", "prismatic", "mirror"}
 RIM_PART = re.compile(r"\b(opening|interior|inside|rim|mouth)\b", re.I)
 
 
@@ -160,6 +160,11 @@ async def _evaluate_inner(run: Run, llm, spec: ShapeSpec, view: str, i: int, pro
         if spec.symmetry == "axisymmetric" and view == "front":
             iou, _ = silhouette.mirror_iou(sil.mask)
             gates["G5_mirror"] = {"pass": iou >= 0.92, "iou": round(iou, 3)}
+        elif (ia := hull.symmetric_image_axis(spec, view)) is not None:
+            # looser than axisymmetric: these views are symmetrised before the hull anyway
+            iou = hull.view_mirror_iou(sil.mask, ia)
+            gates["G5_mirror"] = {"pass": iou >= 0.85, "iou": round(iou, 3),
+                                  "about": "left-right" if ia == 1 else "top-bottom"}
     cand = Candidate(view, i, prompt, f"views/{stem}.svg", f"views/{png_name}", gates, sil)
     if not cand.passed:
         failed = [k for k, g in gates.items() if not g.get("pass")]
@@ -214,7 +219,7 @@ async def run(description: str, *, spec: ShapeSpec | None = None, height_mm: flo
 
         if spec.symmetry not in SUPPORTED:
             raise NotImplementedError(
-                f"'{spec.symmetry}' objects (three views + visual hull) are the next build step; "
+                f"'{spec.symmetry}' objects (no symmetry to lean on) are not built yet; "
                 f"this version handles {sorted(SUPPORTED)}")
 
         # 3-5. draw + gates, all views in parallel; an isometric picture for the viewer alongside
@@ -248,6 +253,7 @@ async def run(description: str, *, spec: ShapeSpec | None = None, height_mm: flo
         # 6. volume
         r.status("volume", "building the solid")
         notes: list[str] = []
+        volume: dict = {}
         if spec.symmetry == "axisymmetric":
             c = accepted["front"]
             prof = profile.radius_profile(c.sil.mask, spec.bbox_mm.H)
@@ -259,7 +265,7 @@ async def run(description: str, *, spec: ShapeSpec | None = None, height_mm: flo
             if sq.get("base_squared_mm"):
                 notes.append(f"base arc flattened over {sq['base_squared_mm']} mm so the object stands flat")
             solid = solids.revolve(prof.z, prof.r, spec.interior)
-        else:  # prismatic
+        elif spec.symmetry == "prismatic":
             c = accepted["top"]
             h, w = c.sil.mask.shape
             long_mm = max(spec.bbox_mm.W, spec.bbox_mm.D)
@@ -268,6 +274,24 @@ async def run(description: str, *, spec: ShapeSpec | None = None, height_mm: flo
             notes.append(f"footprint {W:.1f} x {D:.1f} mm from the drawing's proportions")
             contours = profile.mask_contours_mm(c.sil.mask, W, D)
             solid = solids.extrude(contours, spec.bbox_mm.H, spec.interior)
+        else:  # mirror: visual hull of the three views
+            rim_views = {v for v, c in accepted.items() if any(RIM_PART.search(n or "") for n in c.sil.dropped)}
+            hb = hull.build({v: c.sil.mask for v, c in accepted.items()}, spec, rim_views)
+            spec.bbox_mm.W, spec.bbox_mm.D = hb.W, hb.D
+            for v, m in hb.masks.items():
+                Image.fromarray(m).save(rd / "masks" / f"hull_{v}.png")
+            volume = {"method": "visual hull", "mirror_axis": hb.axis, "flipped_view": hb.flipped,
+                      "mirror_iou": hb.mirror_iou, "gates": hb.gates,
+                      "masks": {v: f"masks/hull_{v}.png" for v in hb.masks}}
+            g = hb.gates
+            if not g.get("G7_cross_view", {"pass": True})["pass"]:
+                best_effort.append(f"top view proportions ({g['G7_cross_view']['top_aspect']}) disagree with "
+                                   f"front and side ({g['G7_cross_view']['front_side_aspect']}) by more than 15 %")
+            if not g["G9_reprojection"]["pass"]:
+                worst = min(hull.VIEWS, key=lambda v: g["G9_reprojection"][v])
+                best_effort.append(f"views disagree: only {g['G9_reprojection'][worst]:.0%} of the {worst} "
+                                   f"view survives the other two")
+            solid = hb.solid
         notes += solid.notes
         (rd / "spec.json").write_text(spec.model_dump_json(indent=1))
 
@@ -289,6 +313,7 @@ async def run(description: str, *, spec: ShapeSpec | None = None, height_mm: flo
                       for v, c in accepted.items()},
             "reference": None,
             "mesh": mesh,
+            "volume": volume or None,
             "slices": {"dir": "slices", "manifest": "slices/manifest.json",
                        "layer_count": manifest["layer_count"], "gates": manifest["gates"]},
             "notes": notes,
@@ -338,6 +363,15 @@ def _write_report(rd: Path, res: dict) -> None:
     for v, info in res["views"].items():
         lines += [f"### {v}", f"Prompt: `{info['prompt']}`", "", f"![{v}]({info['png']})", "", "| Gate | Pass | Detail |", "| --- | --- | --- |"]
         for g, d in info["gates"].items():
+            detail = ", ".join(f"{k}={val}" for k, val in d.items() if k != "pass")
+            lines.append(f"| {g} | {'yes' if d.get('pass') else 'NO'} | {detail} |")
+        lines.append("")
+    vol = res.get("volume")
+    if vol:
+        lines += ["## Volume", "", f"- Method: {vol['method']}, mirror plane {vol['mirror_axis'].upper()} = 0"
+                  + (f", {vol['flipped_view']} view mirrored" if vol.get("flipped_view") else ""), "",
+                  "| Gate | Pass | Detail |", "| --- | --- | --- |"]
+        for g, d in vol["gates"].items():
             detail = ", ".join(f"{k}={val}" for k, val in d.items() if k != "pass")
             lines.append(f"| {g} | {'yes' if d.get('pass') else 'NO'} | {detail} |")
         lines.append("")
