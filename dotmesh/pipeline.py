@@ -19,7 +19,7 @@ from .config import Settings, get_settings
 from .espresso import prompts as esp_prompts
 from .espresso.client import EspressoClient, EspressoError, ImageRejected, KeyExpired, UnsupportedRequest
 from .espresso.reference_image import ReferenceImage
-from .geometry import export, hull, parts_hull, profile, slicing, solids
+from .geometry import export, hull, profile, slicing, solids
 from .llm.gemini import get_llm
 from .llm.views import ViewGenerator
 from .spec import Question, ShapeSpec, default_layer_height
@@ -415,23 +415,6 @@ def _volume(r: Run, spec: ShapeSpec, sils: dict[str, silhouette.Silhouette],
     return solid, notes, volume
 
 
-def _volume_by_parts(r: Run, spec: ShapeSpec, views: dict[str, "parts_hull.PartView"],
-                     best_effort: list[str]) -> tuple[solids.Solid, list[str], dict]:
-    """Step 6 for painted drawings: one hull per painted object, views registered by them."""
-    r.status("volume", "building one solid per painted object")
-    ph = parts_hull.build(views, spec.bbox_mm.H)
-    spec.bbox_mm.W, spec.bbox_mm.D = ph.W, ph.D
-    notes = list(ph.solid.notes)
-    if spec.interior.type == "hollow":
-        notes.append("hollow interior not cut: painted objects are built solid")
-    if not ph.gates["G9_reprojection"]["pass"]:
-        g = ph.gates["G9_reprojection"]
-        worst = min((v for v in g if v != "pass"), key=lambda v: g[v])
-        best_effort.append(f"the painted objects fill only {g[worst]:.0%} of the {worst} view's outline")
-    (r.dir / "spec.json").write_text(spec.model_dump_json(indent=1))
-    return ph.solid, notes, {"method": "painted objects", "gates": ph.gates, "objects": ph.objects}
-
-
 def _mesh_and_slices(r: Run, spec: ShapeSpec, solid: solids.Solid, best_effort: list[str]) -> tuple[dict, dict]:
     """Steps 7-8: mesh files and one SVG per layer, both from the same solid."""
     r.status("mesh", "meshing")
@@ -464,8 +447,6 @@ class FaceEdit:
     svg: str
     drop: list[str] = field(default_factory=list)
     source: str = ""  # where the drawing came from, for the record
-    # component id -> colour: parts painted one colour are one object, in every view
-    colors: dict[str, str] = field(default_factory=dict)
 
 
 def _flip(sil: silhouette.Silhouette, how: str | None) -> silhouette.Silhouette:
@@ -499,68 +480,23 @@ def faces_by_view(spec: ShapeSpec, faces: list[FaceEdit]) -> dict[str, list[Face
     return by_view
 
 
-def _combine(view: str, items: list[tuple[silhouette.Silhouette, dict[str, np.ndarray]]]
-             ) -> tuple[silhouette.Silhouette, dict[str, np.ndarray], list[str]]:
-    """The faces that give one view (front and back, already mirrored onto the front), each
-    with its painted parts. The solid can only fill what every face's outline shows, so the
-    view is their intersection, each stretched to the first one's frame. A painted object
-    takes its own outline where it is painted and the face's whole outline where it is not."""
-    h, w = items[0][0].mask.shape
-    conflicts: list[str] = []
-
-    def fit(m: np.ndarray) -> np.ndarray:
-        if m.shape == (h, w):
-            return m
-        return np.asarray(Image.fromarray(m.astype(np.uint8) * 255).resize((w, h), Image.NEAREST)) > 127
-
-    whole = np.ones((h, w), bool)
-    for sil, _ in items:
-        whole &= fit(sil.mask)
-    if not whole.any():
+def _combine(view: str, sils: list[silhouette.Silhouette]) -> silhouette.Silhouette:
+    """Two faces along one line of sight (front and back, already mirrored onto the front):
+    the solid can only fill what both outlines show, so the view is their intersection, each
+    stretched to the first one's frame."""
+    if len(sils) == 1:
+        return sils[0]
+    h, w = sils[0].mask.shape
+    m = sils[0].mask.copy()
+    for s in sils[1:]:
+        m &= np.asarray(Image.fromarray(s.mask.astype(np.uint8) * 255).resize((w, h), Image.NEAREST)) > 127
+    if not m.any():
         raise ValueError(f"the drawings for the {view} view do not overlap at all")
-    parts = {}
-    for c in sorted({c for _, p in items for c in p}):
-        m = whole.copy()
-        painted = [fit(p[c]) for _, p in items if c in p]
-        agree = np.logical_and.reduce(painted)
-        if len(painted) > 1 and agree.sum() < 0.3 * min(x.sum() for x in painted):
-            # painted on different parts in the two faces (or the faces are not mirror
-            # images): the primary face (front, right, top come first) wins
-            conflicts.append(c)
-            parts[c] = whole & painted[0]
-            continue
-        for sil, p in items:
-            m &= fit(p[c]) if c in p else fit(sil.mask)
-        parts[c] = m
-    ys, xs = np.nonzero(whole)
-    box = (slice(ys.min(), ys.max() + 1), slice(xs.min(), xs.max() + 1))
-    whole = np.ascontiguousarray(whole[box])
-    parts = {c: np.ascontiguousarray(m[box]) for c, m in parts.items()}
-    first = items[0][0]
-    dropped = sorted({n for sil, _ in items for n in sil.dropped})
-    return (silhouette.Silhouette(whole, whole, (0, 0, whole.shape[1], whole.shape[0]),
-                                  whole.shape[1] / whole.shape[0], first.parts, dropped, first.gates), parts, conflicts)
-
-
-def _painted(svg: str, sil: silhouette.Silhouette, colors: dict[str, str]) -> dict[str, np.ndarray]:
-    """Masks of the painted objects (and of the unpainted rest), in the frame of sil.mask."""
-    ids = {p["id"] for p in silhouette.list_parts(svg)}
-    colors = {i: c for i, c in colors.items() if i in ids}
-    if not colors:
-        return {}
-    groups: dict[str, set[str]] = {}
-    for i, c in colors.items():
-        groups.setdefault(c, set()).add(i)
-    rest = ids - set(colors)
-    if rest:
-        groups[parts_hull.REST] = rest
-    full = silhouette.group_masks(svg, groups, sil.full_mask.shape)
-    x0, y0, x1, y1 = sil.bbox_px
-    return {c: np.ascontiguousarray(m[y0:y1, x0:x1]) for c, m in full.items()}
-
-
-def _flip_mask(m: np.ndarray, how: str | None) -> np.ndarray:
-    return m if not how else np.ascontiguousarray(m[:, ::-1] if how == "lr" else m[::-1])
+    ys, xs = np.nonzero(m)
+    m = np.ascontiguousarray(m[ys.min():ys.max() + 1, xs.min():xs.max() + 1])
+    dropped = sorted({n for s in sils for n in s.dropped})
+    return silhouette.Silhouette(m, m, (0, 0, m.shape[1], m.shape[0]), m.shape[1] / m.shape[0],
+                                 sils[0].parts, dropped, sils[0].gates)
 
 
 def rebuild(parent_id: str, faces: list[FaceEdit], *, run_dir: Path | None = None,
@@ -589,8 +525,6 @@ def rebuild(parent_id: str, faces: list[FaceEdit], *, run_dir: Path | None = Non
         by_view = faces_by_view(spec, faces)
         r.status("plan", f"rebuilding from your edits: {', '.join(f'{fe.face} face' for fe in faces)}")
         sils: dict[str, silhouette.Silhouette] = {}
-        painted_views: dict[str, parts_hull.PartView] = {}
-        edit_notes: list[str] = []
         result["views"], result["faces"] = {}, {}
         for view, group in by_view.items():
             per_face = []
@@ -604,24 +538,16 @@ def rebuild(parent_id: str, faces: list[FaceEdit], *, run_dir: Path | None = Non
                 if sil.mask.size <= 4 or not sil.mask.any():
                     raise ValueError(f"the {fe.face} face's drawing has nothing left to build from")
                 sil.dropped = removed  # the user's removals: a removed rim oval squares the rim
-                how = FACES[fe.face][1]
-                painted = {c: _flip_mask(m, how) for c, m in _painted(svg, sil, fe.colors).items()}
-                per_face.append((_flip(sil, how), painted))
+                per_face.append(_flip(sil, FACES[fe.face][1]))
                 result["faces"][fe.face] = {"view": view, "source": fe.source, "drop": fe.drop,
-                                            "colors": fe.colors,
                                             "source_svg": f"views/{stem}_source.svg", "removed": removed}
                 r.status("draw", f"{view} view from the {fe.face} face"
                          + (f", without {', '.join(removed)}" if removed else ""))
-            sil, parts, conflicts = _combine(view, per_face)
-            for c in conflicts:
-                if c != parts_hull.REST:
-                    faces_txt = " and ".join(fe.face for fe in group)
-                    edit_notes.append(f"{c} sits on different parts on the {faces_txt} faces: used the {group[0].face} face's")
+            sil = _combine(view, per_face)
             Image.fromarray(sil.mask).save(rd / "masks" / f"{view}_edited.png")
             gates = dict(sil.gates)
             gates["G6_aspect"] = _aspect_gate(spec, view, sil)
             sils[view] = sil
-            painted_views[view] = parts_hull.PartView(sil.mask, parts)
             first = group[0].face
             names = " and ".join(fe.face for fe in group)
             result["views"][view] = {"svg": f"views/{first}_edited.svg", "png": f"views/{first}_edited.png",
@@ -631,21 +557,14 @@ def rebuild(parent_id: str, faces: list[FaceEdit], *, run_dir: Path | None = Non
                 r.status("draw", f"{view} view: the {names} faces combined (what both show)")
 
         best_effort: list[str] = []
-        colours = {c for pv in painted_views.values() for c in pv.parts if c != parts_hull.REST}
-        if colours and spec.symmetry in ("mirror", "free") and "front" in painted_views and len(painted_views) >= 2:
-            solid, notes, volume = _volume_by_parts(r, spec, painted_views, best_effort)
-        else:
-            if colours:
-                r.status("volume", "painted objects need the front view and one more, on a mirror or free "
-                         "object: building from the whole outlines")
-            solid, notes, volume = _volume(r, spec, sils, best_effort)
+        solid, notes, volume = _volume(r, spec, sils, best_effort)
         mesh, manifest = _mesh_and_slices(r, spec, solid, best_effort)
         status = "best_effort" if best_effort else "ok"
         result.update({
             "status": status, "spec": spec.model_dump(), "mesh": mesh, "volume": volume or None,
             "slices": {"dir": "slices", "manifest": "slices/manifest.json",
                        "layer_count": manifest["layer_count"], "gates": manifest["gates"]},
-            "notes": [f"rebuilt from your edits of {parent_id}"] + edit_notes + notes, "best_effort": best_effort,
+            "notes": [f"rebuilt from your edits of {parent_id}"] + notes, "best_effort": best_effort,
             "seconds": round(time.time() - t0, 1),
         })
         (rd / "result.json").write_text(json.dumps(result, indent=1))
@@ -686,8 +605,7 @@ def _write_report(rd: Path, res: dict) -> None:
         lines.append("")
     vol = res.get("volume")
     if vol:
-        lines += ["## Volume", "", f"- Method: {vol['method']}"
-                  + (f", mirror plane {vol['mirror_axis'].upper()} = 0" if vol.get("mirror_axis") else "")
+        lines += ["## Volume", "", f"- Method: {vol['method']}, mirror plane {vol['mirror_axis'].upper()} = 0"
                   + (f", {vol['flipped_view']} view mirrored" if vol.get("flipped_view") else ""), "",
                   "| Gate | Pass | Detail |", "| --- | --- | --- |"]
         for g, d in vol["gates"].items():

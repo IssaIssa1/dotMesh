@@ -252,26 +252,3 @@ def mirror_iou(mask: np.ndarray, span: float = 0.1) -> tuple[float, float]:
         if iou > best[0]:
             best = (float(iou), (c2 - 1) / 2)
     return best
-
-
-def group_masks(svg: str, groups: dict[str, set[str]], shape: tuple[int, int]) -> dict[str, np.ndarray]:
-    """One full-canvas mask per group of parts (component ids), rendered exactly as extract()
-    renders the whole drawing, so every group lines up with the whole silhouette. Used for
-    colour-coded parts: the user paints parts that are one object in the same colour."""
-    out: dict[str, np.ndarray] = {}
-    for key, ids in groups.items():
-        root = _parse(svg)
-        parent = {c: p for p in root.iter() for c in p}
-        for g in list(root.iter(f"{{{SVG_NS}}}g")):
-            gid = g.get("id") or ""
-            if gid.startswith("component") and gid not in ids and g in parent:
-                parent[g].remove(g)
-        clean, _, _, _ = prepare_svg(ET.tostring(root, encoding="unicode"), name_rule=False)
-        img = np.asarray(Image.open(io.BytesIO(render_png(clean, background="#ffffff"))).convert("L"))
-        raw = img < 128
-        if raw.shape != shape:
-            raw = np.asarray(Image.fromarray(raw.astype(np.uint8) * 255).resize(shape[::-1], Image.NEAREST)) > 127
-        rad = max(1, round(0.004 * max(raw.shape)))  # the same seam closing as extract()
-        m = ndimage.binary_closing(np.pad(raw, rad), structure=morphology.disk(rad))[rad:-rad, rad:-rad] | raw
-        out[key] = m
-    return out
