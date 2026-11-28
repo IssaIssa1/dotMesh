@@ -63,6 +63,17 @@ class ShapeSpec(BaseModel):
     def _derive(self) -> "ShapeSpec":
         # Views always follow from symmetry; never trust a free-form list.
         self.views = list(VIEWS_BY_SYMMETRY[self.symmetry])  # type: ignore[assignment]
+        if self.symmetry == "mirror":
+            # The appendage is placed on +X, which breaks left-right symmetry: the plane
+            # must then be Y = 0. Symmetrising across the appendage would erase it.
+            if self.appendage:
+                self.mirror_axis = "y"
+                # Espresso cannot draw an appendage end-on: asked for the side view of a mug
+                # with the handle toward the viewer, it drew the front view again, 3 of 3
+                # wordings (2026-11-28). The side is derived from the front view instead.
+                self.views = ["front", "top"]  # type: ignore[assignment]
+            elif not self.mirror_axis:
+                self.mirror_axis = "x"
         if self.interior.type == "hollow" and not self.interior.wall_mm:
             self.interior.wall_mm = max(1.0, round(min(self.bbox_mm.W, self.bbox_mm.D) * 0.04, 1))
         return self
