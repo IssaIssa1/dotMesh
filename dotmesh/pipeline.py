@@ -23,7 +23,7 @@ from .llm.gemini import get_llm
 from .spec import Question, ShapeSpec, default_layer_height
 from .vision import silhouette
 
-SUPPORTED = {"axisymmetric", "prismatic", "mirror"}
+SUPPORTED = {"axisymmetric", "prismatic", "mirror", "free"}
 RIM_PART = re.compile(r"\b(opening|interior|inside|rim|mouth)\b", re.I)
 
 
@@ -312,13 +312,13 @@ async def run(description: str, *, spec: ShapeSpec | None = None, height_mm: flo
             notes.append(f"footprint {W:.1f} x {D:.1f} mm from the drawing's proportions")
             contours = profile.mask_contours_mm(c.sil.mask, W, D)
             solid = solids.extrude(contours, spec.bbox_mm.H, spec.interior)
-        else:  # mirror: visual hull of the three views
+        else:  # mirror and free: visual hull of the views
             rim_views = {v for v, c in accepted.items() if any(RIM_PART.search(n or "") for n in c.sil.dropped)}
             hb = hull.build({v: c.sil.mask for v, c in accepted.items()}, spec, rim_views)
             spec.bbox_mm.W, spec.bbox_mm.D = hb.W, hb.D
             for v, m in hb.masks.items():
                 Image.fromarray(m).save(rd / "masks" / f"hull_{v}.png")
-            volume = {"method": "visual hull", "mirror_axis": hb.axis, "flipped_view": hb.flipped,
+            volume = {"method": "visual hull", "mirror_axis": hb.axis, "flipped_views": hb.flipped,
                       "mirror_iou": hb.mirror_iou, "gates": hb.gates,
                       "masks": {v: f"masks/hull_{v}.png" for v in hb.masks}}
             g = hb.gates
@@ -411,8 +411,10 @@ def _write_report(rd: Path, res: dict) -> None:
         lines.append("")
     vol = res.get("volume")
     if vol:
-        lines += ["## Volume", "", f"- Method: {vol['method']}, mirror plane {vol['mirror_axis'].upper()} = 0"
-                  + (f", {vol['flipped_view']} view mirrored" if vol.get("flipped_view") else ""), "",
+        plane = f"mirror plane {vol['mirror_axis'].upper()} = 0" if vol["mirror_axis"] else "no mirror plane"
+        flipped = " and ".join(vol.get("flipped_views") or [])
+        lines += ["## Volume", "", f"- Method: {vol['method']}, {plane}"
+                  + (f"; mirrored to agree with the top view: {flipped}" if flipped else ""), "",
                   "| Gate | Pass | Detail |", "| --- | --- | --- |"]
         for g, d in vol["gates"].items():
             detail = ", ".join(f"{k}={val}" for k, val in d.items() if k != "pass")

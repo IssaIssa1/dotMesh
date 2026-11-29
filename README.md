@@ -62,17 +62,19 @@ Tests: `.venv/bin/python -m pytest -q tests`
    view's proportions against front and side (G7), and how much of each drawing survives the
    other two in the hull (G9).
 5. **Solid**: round objects are revolved from their radius profile; flat-sided objects are
-   extruded from their footprint (manifold3d, always watertight). Mirror objects are the
-   visual hull of front, side and top: each silhouette is extruded along its line of sight
+   extruded from their footprint (manifold3d, always watertight). Mirror and free objects
+   are the visual hull of front, side and top: each silhouette is extruded along its line of sight
    and the three prisms are intersected exactly, so no voxels and no marching cubes. Before
-   that, the views the mirror plane crosses are symmetrised (signed distance averaged with
-   its reflection), drawn base arcs are squared off, and a view drawn facing the wrong way
-   (handle on the left) is mirrored back. Espresso cannot draw an appendage end-on, so for
+   that, for mirror objects, the views the mirror plane crosses are symmetrised (signed
+   distance averaged with its reflection); drawn base arcs are squared off, and a view drawn
+   facing the wrong way (handle on the left) is mirrored back, on both horizontal axes for a
+   free object. Espresso cannot draw an appendage end-on, so for
    an object with one (a mug's handle) the side view is not drawn: it is the front view's
    body (the front intersected with its own reflection), and the top view is placed on the
    front by the body. Hollow objects get an inward offset with open ends
-   as specified; for mirror objects, cavity parts narrower than two walls are left solid,
-   so a handle stays solid.
+   as specified; for hull objects, cavity parts narrower than two walls are left solid, so a
+   handle stays solid, and a cavity piece that would be sealed inside stays solid when the
+   spec has an open end.
 6. **Slices**: cut from the final solid, so slices and mesh always agree. 1 SVG unit = 1 mm.
 
 ## Status
@@ -82,6 +84,6 @@ Tests: `.venv/bin/python -m pytest -q tests`
 | Axisymmetric (vase, pawn, bottle) | front | working |
 | Prismatic (gear, cookie cutter, coaster) | top | working |
 | Mirror (mug with handle, chair) | front, side, top; front, top with an appendage | working (visual hull) |
-| Free (animal, sculpture) | front, side, top | later |
+| Free (animal, sculpture) | front, side, top | working (visual hull, as drawn; boxy on curvy shapes) |
 
 The full plan is in `SVG Slices to 3D Build Plan.md`.

@@ -16,3 +16,6 @@ venv/
 
 # OS
 .DS_Store
+
+# Git worktrees (one per request, see CLAUDE.md)
+.claude/worktrees/
