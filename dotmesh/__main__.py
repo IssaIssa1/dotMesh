@@ -32,7 +32,7 @@ def main() -> int:
                     help="also build it the Gemini way from these pictures, comma-separated: "
                          f"{','.join(gemini_route.INPUTS)}; 'none' for words only")
     ap.add_argument("--route", choices=("auto", "parts", "views"), default="auto",
-                    help="with --image: 'auto' builds mirror and free objects from parts fitted to "
+                    help="with --image: 'auto' builds mirror, free and prismatic objects from parts fitted to "
                          "Espresso's labelled drawing of the photo and falls back to the views; 'parts' "
                          "never falls back; 'views' always draws the views")
     ap.add_argument("--reslice", type=Path, metavar="RUN_DIR",

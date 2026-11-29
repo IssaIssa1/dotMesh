@@ -421,7 +421,7 @@ async def run(description: str, *, spec: ShapeSpec | None = None, height_mm: flo
     photo shows (None: the planner decides). The description may then be empty.
     `reference`: also draw a picture for the viewer (the command line has no use for it).
 
-    `route`: with a photo, "auto" first builds mirror and free objects from parts fitted to
+    `route`: with a photo, "auto" first builds mirror, free and prismatic objects from parts fitted to
     Espresso's labelled drawing of the photo (parts_route.py) and draws the views only if
     that fails; "parts" tries that for any object and fails rather than fall back; "views"
     never tries it.
@@ -496,7 +496,7 @@ async def run(description: str, *, spec: ShapeSpec | None = None, height_mm: flo
         if not description:  # photo only: name the run after what the planner saw
             description = r.description = result["description"] = spec.object_phrase
         r.status("plan", f"{spec.symmetry}: {spec.object_phrase}")
-        try_parts = bool(images) and (route == "parts" or (route == "auto" and spec.symmetry in ("mirror", "free")))
+        try_parts = bool(images) and (route == "parts" or (route == "auto" and spec.symmetry in ("mirror", "free", "prismatic")))
         for k, v in enumerate(pv if not try_parts else []):  # the parts route says what it does itself
             which = "your photo" if len(pv) == 1 else f"photo {k + 1}"
             r.status("plan", f"{which} shows the {v} view: that view is drawn from it first" if v else

@@ -127,7 +127,24 @@ What the real runs changed:
   plain block. Without: "box", "lid", and the check fails it (10.4 px, hole lost) while
   the fitted model passes (3.3 px). Threshold 7 px.
 
-Next: step 9 (more objects, two tests).
+Step 9, default route:
+
+| photo | planner | result |
+|---|---|---|
+| wooden organizer tray (photo made by F13, `photo: true`) | prismatic | parts: tray + 2 dividers, 320 x 221 x 63 mm, ok in 61 s |
+| black wireless mouse | mirror | parts rejected at G14 (labels 0.66 < 0.70), built from the views: best_effort in 77 s |
+
+- `auto` now also tries parts for prismatic objects: the planner called the organizer
+  prismatic, so it skipped the parts route and the views failed.
+- Open: the mouse fell back by a small margin (0.66 against 0.70; "body" and "shell" count
+  as tray words). On the organizer, the end walls' inner faces were taken for fins (thin
+  extra plates beside the walls) and the dividers stop short of full depth.
+- Found, not fixed: two runs started in the same second get the same run folder
+  (`new_run_dir` is time + description), so parallel runs overwrite each other.
+- Tests: `tests/test_parts.py` (camera + tray from a synthetic labelled drawing; a
+  partition found where it stands). Written, not run.
+- Viewer: the server serves the new card, `views/roundtrip.svg` and the result fields; not
+  looked at in a browser.
 
 ## Risks
 
