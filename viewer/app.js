@@ -12,17 +12,17 @@ const canvas = $("c");
 const renderer = new THREE.WebGLRenderer({ canvas, antialias: true });
 renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
 const scene = new THREE.Scene();
-scene.background = new THREE.Color(0x0f1115);
+scene.background = new THREE.Color(0x24493f); // cutting-mat green
 const camera = new THREE.PerspectiveCamera(40, 1, 0.1, 20000);
 const controls = new OrbitControls(camera, canvas);
 controls.enableDamping = true;
-controls.autoRotate = true;
+controls.autoRotate = !matchMedia("(prefers-reduced-motion: reduce)").matches;
 controls.autoRotateSpeed = 0.8;
-scene.add(new THREE.HemisphereLight(0xffffff, 0x223344, 1.1));
+scene.add(new THREE.HemisphereLight(0xffffff, 0x2a4a40, 1.1));
 const sun = new THREE.DirectionalLight(0xffffff, 1.6);
 sun.position.set(1, 2, 1.5);
 scene.add(sun);
-const grid = new THREE.GridHelper(1, 20, 0x2b3240, 0x1d222b);
+const grid = new THREE.GridHelper(1, 20, 0x5c8a7b, 0x3d6a5d);
 scene.add(grid);
 
 const state = { id: null, man: null, res: null, plates: [], solid: null, ghost: null, group: new THREE.Group(),
@@ -59,8 +59,11 @@ function parseLayer(svgText) {
   return shapes;
 }
 
-function layerColor(t) {
-  return new THREE.Color().setHSL(0.06 + 0.5 * t, 0.75, 0.58);
+// birch ply, darker at the base; alternate sheets differ slightly so each layer reads
+const BIRCH_LO = new THREE.Color(0xc39a63), BIRCH_HI = new THREE.Color(0xecd8b2);
+function layerColor(t, i) {
+  const c = BIRCH_LO.clone().lerp(BIRCH_HI, t);
+  return i % 2 ? c.offsetHSL(0, 0, -0.035) : c;
 }
 
 // ---------- loading a run ----------
@@ -72,7 +75,7 @@ async function loadRun(id) {
   clearScene();
   Object.assign(state, { id, res, man, selected: -1, hovered: -1 });
   $("empty").style.display = "none";
-  $("title").innerHTML = `<b>${esc(res.spec.object_phrase)}</b>${res.spec.bbox_mm.W.toFixed(0)} × ${res.spec.bbox_mm.D.toFixed(0)} × ${res.spec.bbox_mm.H.toFixed(0)} mm · ${man.layer_count} layers of ${man.layer_height_mm} mm<span class="badge ${res.status}">${res.status.replace("_", " ")}</span>`;
+  $("title").innerHTML = `<b>${esc(res.spec.object_phrase)}</b>${res.spec.bbox_mm.W.toFixed(0)} × ${res.spec.bbox_mm.D.toFixed(0)} × ${res.spec.bbox_mm.H.toFixed(0)} mm, ${man.layer_count} layers of ${man.layer_height_mm} mm<span class="badge ${res.status}">${res.status.replace("_", " ")}</span>`;
   document.querySelectorAll(".run").forEach((e) => e.classList.toggle("sel", e.dataset.id === id));
   renderPanels(res, man);
 
@@ -80,15 +83,16 @@ async function loadRun(id) {
   const size = Math.max(W, D, H);
   grid.scale.setScalar(size * 2.2);
   controls.target.set(0, H * 0.75, 0);
-  camera.position.set(size * 1.6, H * 1.3 + size * 0.5, size * 1.9);
+  const back = Math.max(1, 1.3 / camera.aspect); // tall, narrow screens need the camera further out
+  camera.position.set(size * 1.6 * back, H * 1.3 + size * 0.5 * back, size * 1.9 * back);
   camera.near = size / 200; camera.far = size * 50; camera.updateProjectionMatrix();
 
   // solid + ghost
   const gltf = await new GLTFLoader().loadAsync(`/runs/${id}/mesh.glb`);
   const geo = [];
   gltf.scene.traverse((o) => { if (o.isMesh) geo.push(o.geometry); });
-  state.solid = new THREE.Mesh(geo[0], new THREE.MeshStandardMaterial({ color: 0xff7a45, roughness: 0.55, metalness: 0.05 }));
-  state.ghost = new THREE.Mesh(geo[0], new THREE.MeshBasicMaterial({ color: 0x8b93a1, wireframe: true, transparent: true, opacity: 0.06 }));
+  state.solid = new THREE.Mesh(geo[0], new THREE.MeshStandardMaterial({ color: 0xd8b47f, roughness: 0.7, metalness: 0 }));
+  state.ghost = new THREE.Mesh(geo[0], new THREE.MeshBasicMaterial({ color: 0xd9e6df, wireframe: true, transparent: true, opacity: 0.07 }));
   state.group.add(state.solid, state.ghost);
 
   // plates
@@ -104,7 +108,7 @@ async function loadRun(id) {
     if (!shapes.length) return;
     const g = new THREE.ExtrudeGeometry(shapes, { depth: thick, bevelEnabled: false, curveSegments: 1 });
     g.rotateX(Math.PI / 2); // shape (x, y) -> world (x, z); extrusion goes down -y
-    const mat = new THREE.MeshStandardMaterial({ color: layerColor(i / Math.max(1, shown.length - 1)), roughness: 0.6 });
+    const mat = new THREE.MeshStandardMaterial({ color: layerColor(i / Math.max(1, shown.length - 1), i), roughness: 0.7 });
     const p = new THREE.Mesh(g, mat);
     p.position.set(o.xmin, 0, -o.ymax);
     p.userData = { z: l.z_mm + o.zmin, i, layer: l, svgIndex: i, base: mat.color.clone() };
@@ -183,12 +187,12 @@ function selectPlate(i) {
   if (prev) prev.material.emissive.setHex(0x000000);
   state.selected = i;
   const p = state.plates[i];
-  p.material.emissive.setHex(0x553311);
+  p.material.emissive.setHex(0x9a1810); // laser-cut red marks the layer in hand
   const l = p.userData.layer;
   $("layersvg").innerHTML = state.layerSvgs[p.userData.svgIndex].replace(/width="[^"]*mm" height="[^"]*mm"/, "");
-  $("layerinfo").textContent = `Layer ${l.index + 1} of ${state.man.layer_count} · z = ${l.z_mm.toFixed(2)} mm · ` +
-    `${(l.area_mm2 / 100).toFixed(1)} cm² · ${l.regions} region${l.regions === 1 ? "" : "s"} · ` +
-    `${state.man.bbox_mm.W.toFixed(1)} × ${state.man.bbox_mm.D.toFixed(1)} mm frame`;
+  $("layerinfo").innerHTML = `<b>Layer ${l.index + 1} of ${state.man.layer_count}</b>, ${l.z_mm.toFixed(2)} mm up. ` +
+    `${(l.area_mm2 / 100).toFixed(1)} cm² in ${l.regions} region${l.regions === 1 ? "" : "s"}, ` +
+    `cut from a ${state.man.bbox_mm.W.toFixed(1)} × ${state.man.bbox_mm.D.toFixed(1)} mm sheet.`;
 }
 
 // ---------- panels ----------
@@ -323,11 +327,12 @@ async function refreshRuns() {
   const runs = await (await fetch("/api/runs")).json();
   // dev mode also lists failed and running runs, so their F13 calls can be inspected
   $("runs").innerHTML = runs.filter((r) => state.dev || hasModel(r)).map((r) =>
-    `<div class="run${r.id === state.id || r.id === state.devRun ? " sel" : ""}" data-id="${r.id}" data-model="${hasModel(r) ? 1 : 0}">` +
+    `<div class="run${r.id === state.id || r.id === state.devRun ? " sel" : ""}" role="button" tabindex="0" data-id="${r.id}" data-model="${hasModel(r) ? 1 : 0}">` +
     (r.thumb ? `<img src="/runs/${r.id}/${r.thumb}" alt="">` : `<img alt="" src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='4' height='3'/%3E">`) +
     `<div>${state.dev ? `<span class="st ${r.status}">${esc(r.status || "")}</span> ` : ""}${esc(r.description || r.id)}</div></div>`).join("");
   document.querySelectorAll(".run").forEach((e) => {
     e.onclick = () => (e.dataset.model === "1" ? loadRun(e.dataset.id) : setDevRun(e.dataset.id));
+    e.onkeydown = (ev) => { if (ev.key === "Enter" || ev.key === " ") { ev.preventDefault(); e.onclick(); } };
   });
   return runs;
 }
@@ -464,8 +469,8 @@ function esc(s) { return String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<
 
 $("go").onclick = generate;
 $("desc").addEventListener("keydown", (e) => { if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) generate(); });
-$("ideas").innerHTML = IDEAS.map((i) => `<span class="chip">${i}</span>`).join("");
-$("ideas").querySelectorAll(".chip").forEach((c) => { c.onclick = () => { $("desc").value = c.textContent; }; });
+$("ideas").innerHTML = IDEAS.map((i) => `<button type="button" class="chip">${i}</button>`).join("");
+$("ideas").querySelectorAll(".chip").forEach((c) => { c.onclick = () => { $("desc").value = c.textContent; $("desc").focus(); }; });
 
 // ---------- loop ----------
 function tick(now) {
