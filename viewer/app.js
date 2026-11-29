@@ -4,8 +4,6 @@ import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
 import { toCreasedNormals } from "three/addons/utils/BufferGeometryUtils.js";
 
 const $ = (id) => document.getElementById(id);
-const IDEAS = ["a ceramic vase with a narrow neck", "a chess pawn", "a star-shaped cookie cutter",
-  "a gear with twelve teeth", "a wine glass", "a table lamp shade"];
 const MAX_PLATES = 320; // performance cap; thinner layers are subsampled for display only
 
 // ---------- scene ----------
@@ -808,8 +806,6 @@ function esc(s) { return String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<
 
 $("go").onclick = () => generate();
 $("desc").addEventListener("keydown", (e) => { if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) generate(); });
-$("ideas").innerHTML = IDEAS.map((i) => `<button type="button" class="chip">${i}</button>`).join("");
-$("ideas").querySelectorAll(".chip").forEach((c) => { c.onclick = () => { $("desc").value = c.textContent; $("desc").focus(); }; });
 
 // ---------- voice: Gradium speech to text, through /api/speech ----------
 // Recorded with MediaRecorder, then decoded and resampled here to 24 kHz mono WAV: Gradium

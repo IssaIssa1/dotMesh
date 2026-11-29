@@ -71,10 +71,6 @@
   button.ghost:hover { border-color: var(--graphite); }
   button.ghost.on { background: var(--mat); border-color: var(--mat); color: var(--field); }
   #go { width: 100%; margin-top: 14px; padding: 11px 14px; font-size: 15px; font-stretch: 112%; }
-  .chips { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 8px; }
-  .chip { font-size: 12px; font-weight: 400; padding: 3px 9px; border-radius: 99px; border: 1px solid var(--rule);
-    background: transparent; color: var(--graphite); }
-  .chip:hover { background: var(--field); color: var(--ink); border-color: var(--graphite); }
 
   #log { list-style: none; margin: 0; padding: 0; font-size: 12.5px; color: var(--graphite); }
   #log li { padding: 4px 0 4px 12px; border-left: 2px solid var(--rule); }
@@ -357,7 +353,6 @@
   <aside class="left">
     <h2>Make something</h2>
     <textarea id="desc" placeholder="a ceramic vase with a narrow neck" aria-label="Describe an object"></textarea>
-    <div class="chips" id="ideas" aria-label="Ideas to try"></div>
     <div class="tools">
       <button type="button" class="ghost talk" id="talkDescribe" data-label="Speak"><span class="dot"></span><span class="lbl">Speak</span></button>
       <label class="photo" id="photoBox" title="Drop, paste or pick photos of your own object">
