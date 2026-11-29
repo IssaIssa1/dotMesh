@@ -275,11 +275,115 @@ function renderPanels(res) {
 // downloads and notes follow the model on screen: the F13 solid or a Gemini variant
 function renderDownloads() {
   const id = state.id, vid = state.model, base = state.base;
+  const qv = vid ? `?variant=${encodeURIComponent(vid)}` : "";
   $("dl").innerHTML = [
-    [`${base}/mesh.stl`, "STL (print)"], [`${base}/mesh.glb`, "GLB (3D)"],
-    [`/api/runs/${id}/slices.zip${vid ? `?variant=${encodeURIComponent(vid)}` : ""}`, "Slices ZIP"],
+    [`/api/runs/${id}/model.3mf${qv}`, "3MF (Bambu)"], [`${base}/mesh.stl`, "STL (print)"],
+    [`${base}/mesh.glb`, "GLB (3D)"], [`/api/runs/${id}/slices.zip${qv}`, "Slices ZIP"],
     vid ? [`${base}/sections.json`, "Sections"] : [`/api/runs/${id}/report.pdf`, "Report (PDF)"],
   ].map(([h, t]) => `<a href="${h}" download>${t}</a>`).join("");
+  renderBambu();
+}
+
+// ---------- Bambu Studio slicer handoff (live launch + mock preview) ----------
+const BAMBU_KEY = "dotmesh.bambu";
+const BAMBU_PRINTERS = [
+  { id: "p1s", name: "Bambu Lab P1S / X1C", bed_mm: [256, 256, 256] },
+  { id: "a1", name: "Bambu Lab A1", bed_mm: [256, 256, 256] },
+  { id: "a1_mini", name: "Bambu Lab A1 mini", bed_mm: [180, 180, 180] },
+  { id: "h2d", name: "Bambu Lab H2D", bed_mm: [325, 320, 325] },
+];
+const bambuSaved = (() => { try { return JSON.parse(localStorage.getItem(BAMBU_KEY)) || {}; } catch { return {}; } })();
+state.bambu = { installed: false, app_name: null, printers: BAMBU_PRINTERS, printer: bambuSaved.printer || "p1s",
+  fit: bambuSaved.fit ?? true, busy: false, msg: null };
+
+fetch("/api/bambu/status").then((r) => (r.ok ? r.json() : null)).then((info) => {
+  if (!info) return;
+  Object.assign(state.bambu, { installed: info.installed, app_name: info.app_name, printers: info.printers || BAMBU_PRINTERS });
+  if (state.id) renderBambu();
+}).catch(() => {});
+
+function renderBambu() {
+  if (!state.id || !state.man || !state.res) return;
+  const bm = state.bambu;
+  const pr = bm.printers.find((p) => p.id === bm.printer) || bm.printers[0];
+  const [bx, by, bz] = pr.bed_mm;
+  const { W, D, H } = state.man.bbox_mm;
+  const fits = W <= bx && D <= by && H <= bz;
+  const fitScale = fits ? 1 : Math.floor(Math.min(bx / Math.max(W, 1e-6), by / Math.max(D, 1e-6), bz / Math.max(H, 1e-6)) * 1000) / 1000;
+  const scale = !fits && bm.fit ? fitScale : 1;
+  const v = state.model ? state.variants.find((x) => x.id === state.model) : null;
+  const volMm3 = (v ? v.mesh?.volume_mm3 : state.res.mesh?.volume_mm3) || 0;
+  const spec = state.res.spec || {};
+  const hollow = spec.interior?.type === "hollow";
+  const vase = spec.symmetry === "axisymmetric" && spec.interior?.open_top && !spec.interior?.open_bottom;
+  const grams = Math.max(1, Math.round(((volMm3 * scale ** 3) / 1000) * (hollow ? 0.68 : 0.28) * 1.24));
+
+  $("bambu").innerHTML =
+    `<div class="bambu-head"><span><span class="bambu-dot${bm.installed ? " live" : ""}"></span>` +
+      `<b>${bm.installed ? esc(bm.app_name || "BambuStudio.app") : "Mock Slicer Mode"}</b></span>` +
+      `<span class="pill ${fits || bm.fit ? "ok" : "warn"}">${fits ? "Fits plate" : bm.fit ? `Scaled ${Math.round(fitScale * 100)}%` : "Oversized"}</span></div>` +
+    `<select id="bambuPrinter" aria-label="Bambu printer model">${bm.printers.map((p) =>
+      `<option value="${esc(p.id)}"${p.id === pr.id ? " selected" : ""}>${esc(p.name)} (${p.bed_mm.join("×")} mm)</option>`).join("")}</select>` +
+    (!fits ? `<label class="bambu-fit"><input type="checkbox" id="bambuFit"${bm.fit ? " checked" : ""}>` +
+      `Auto-scale to ${Math.round(fitScale * 100)}% so ${W.toFixed(0)}×${D.toFixed(0)}×${H.toFixed(0)} mm fits bed</label>` : "") +
+    `<div class="bambu-meta">` +
+      `<div>Part on plate: <b>${(W * scale).toFixed(0)} × ${(D * scale).toFixed(0)} × ${(H * scale).toFixed(0)} mm</b> · <b>~${grams} g PLA</b></div>` +
+      `<div>Preset: <b>${vase ? "0.20mm Standard · Spiral Vase" : "0.20mm Standard (2 walls, 15% infill)"}</b></div>` +
+    `</div>` +
+    `<div class="bambu-btns">` +
+      `<button type="button" class="bambu-go" id="bambuOpen"${bm.busy ? " disabled" : ""}>` +
+        `${bm.busy ? "Sending…" : bm.installed ? "Open in Bambu Studio" : "Send to Bambu (Mock)"}</button>` +
+      (bm.installed ? `<button type="button" class="ghost bambu-mock" id="bambuMock"${bm.busy ? " disabled" : ""} title="Simulate slicer handoff without opening the desktop app">Mock</button>` : "") +
+    `</div>` +
+    (bm.msg ? `<div class="bambu-msg ${bm.msg.cls}">${bm.msg.html}</div>` : "");
+
+  $("bambuPrinter").onchange = (e) => {
+    bm.printer = e.target.value;
+    bm.msg = null;
+    localStorage.setItem(BAMBU_KEY, JSON.stringify({ printer: bm.printer, fit: bm.fit }));
+    renderBambu();
+  };
+  const fitBox = $("bambuFit");
+  if (fitBox) fitBox.onchange = (e) => {
+    bm.fit = e.target.checked;
+    bm.msg = null;
+    localStorage.setItem(BAMBU_KEY, JSON.stringify({ printer: bm.printer, fit: bm.fit }));
+    renderBambu();
+  };
+  $("bambuOpen").onclick = () => sendToBambu(false);
+  const mockBtn = $("bambuMock");
+  if (mockBtn) mockBtn.onclick = () => sendToBambu(true);
+}
+
+async function sendToBambu(mock) {
+  if (!state.id || state.bambu.busy) return;
+  const bm = state.bambu;
+  bm.busy = true;
+  bm.msg = null;
+  renderBambu();
+  try {
+    const r = await fetch(`/api/runs/${state.id}/bambu`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ variant: state.model || null, printer: bm.printer, fit_to_bed: bm.fit, mock }),
+    });
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(j.detail || r.statusText);
+    const s = j.summary;
+    if (j.launched) {
+      bm.msg = { cls: "ok", html: `Opened <b>${esc(j.file)}</b> in ${esc(j.app_name)} · ${esc(s.printer.name)} · ~${s.filament_pla_g} g PLA` };
+      log(`Opened ${j.file} in ${j.app_name}`);
+    } else {
+      bm.msg = { cls: "ok", html: `Mock handoff ready for <b>${esc(s.printer.name)}</b> (${esc(s.preset)}, ~${s.filament_pla_g} g PLA) · <a href="${esc(j.download_url)}" download>Download ${esc(j.file)}</a>` };
+      log(`Mock Bambu handoff ready: ${j.file} (${s.printer.name})`);
+    }
+  } catch (e) {
+    bm.msg = { cls: "err", html: esc(e.message || String(e)) };
+    log(`Bambu export failed: ${e.message || e}`, "err");
+  } finally {
+    bm.busy = false;
+    renderBambu();
+  }
 }
 
 function renderNotes() {
