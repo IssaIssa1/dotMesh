@@ -13,17 +13,17 @@ const canvas = $("c");
 const renderer = new THREE.WebGLRenderer({ canvas, antialias: true });
 renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
 const scene = new THREE.Scene();
-scene.background = new THREE.Color(0x0f1115);
+scene.background = new THREE.Color(0x24493f); // cutting-mat green
 const camera = new THREE.PerspectiveCamera(40, 1, 0.1, 20000);
 const controls = new OrbitControls(camera, canvas);
 controls.enableDamping = true;
-controls.autoRotate = true;
+controls.autoRotate = !matchMedia("(prefers-reduced-motion: reduce)").matches;
 controls.autoRotateSpeed = 0.8;
-scene.add(new THREE.HemisphereLight(0xffffff, 0x223344, 1.1));
+scene.add(new THREE.HemisphereLight(0xffffff, 0x2a4a40, 1.1));
 const sun = new THREE.DirectionalLight(0xffffff, 1.6);
 sun.position.set(1, 2, 1.5);
 scene.add(sun);
-const grid = new THREE.GridHelper(1, 20, 0x2b3240, 0x1d222b);
+const grid = new THREE.GridHelper(1, 20, 0x5c8a7b, 0x3d6a5d);
 scene.add(grid);
 
 const state = { id: null, man: null, res: null, plates: [], solid: null, ghost: null, group: new THREE.Group(),
@@ -60,8 +60,11 @@ function parseLayer(svgText) {
   return shapes;
 }
 
-function layerColor(t) {
-  return new THREE.Color().setHSL(0.06 + 0.5 * t, 0.75, 0.58);
+// birch ply, darker at the base; alternate sheets differ slightly so each layer reads
+const BIRCH_LO = new THREE.Color(0xc39a63), BIRCH_HI = new THREE.Color(0xecd8b2);
+function layerColor(t, i) {
+  const c = BIRCH_LO.clone().lerp(BIRCH_HI, t);
+  return i % 2 ? c.offsetHSL(0, 0, -0.035) : c;
 }
 
 // ---------- loading a run ----------
@@ -75,6 +78,8 @@ async function loadRun(id) {
   clearTimeout(state.varTimer);
   $("empty").style.display = "none";
   document.querySelectorAll(".run").forEach((e) => e.classList.toggle("sel", e.dataset.id === id));
+  state.lineage = await fetch(`/runs/${id}/lineage.json`).then((r) => (r.ok ? r.json() : null)).catch(() => null);
+  $("talkChange").disabled = !!recording;
   $("gemRun").disabled = !hasModel(res);
   renderPanels(res);
   renderCompare();
@@ -82,7 +87,7 @@ async function loadRun(id) {
   refreshVariants();
 }
 
-const routeName = (v) => (v ? `Gemini · ${v.inputs.length ? v.inputs.join(" + ") : "words only"}` : "F13 route");
+const routeName = (v) => (v ? `Gemini route from ${v.inputs.length ? v.inputs.join(" + ") : "words only"}` : "F13 route");
 
 async function showModel(vid) {
   const id = state.id, res = state.res;
@@ -94,9 +99,10 @@ async function showModel(vid) {
   clearScene();
   Object.assign(state, { man, model: vid, base, selected: -1, hovered: -1 });
   const b = man.bbox_mm;
-  $("title").innerHTML = `<b>${esc(res.spec.object_phrase)}</b>${routeName(v)} · ${b.W.toFixed(0)} × ${b.D.toFixed(0)} × ${b.H.toFixed(0)} mm · ` +
+  $("title").innerHTML = `<b>${esc(res.spec.object_phrase)}</b>${routeName(v)}, ${b.W.toFixed(0)} × ${b.D.toFixed(0)} × ${b.H.toFixed(0)} mm, ` +
     `${man.layer_count} layers of ${man.layer_height_mm} mm` +
-    (v ? "" : `<span class="badge ${res.status}">${res.status.replace("_", " ")}</span>`);
+    (v ? "" : `<span class="badge ${res.status}">${res.status.replace("_", " ")}</span>`) +
+    (state.lineage ? `<span class="lineage">Changed by voice: ${esc(state.lineage.change || "new description")}</span>` : "");
   renderDownloads();
   renderNotes();
   renderCompare();
@@ -107,8 +113,8 @@ async function showModel(vid) {
   // solid + ghost
   const geom = await loadGeometry(`${base}/mesh.glb`);
   if (id !== state.id || state.model !== vid) return;
-  state.solid = new THREE.Mesh(geom, new THREE.MeshStandardMaterial({ color: vid ? 0x45c7ff : 0xff7a45, roughness: 0.55, metalness: 0.05 }));
-  state.ghost = new THREE.Mesh(geom, new THREE.MeshBasicMaterial({ color: 0x8b93a1, wireframe: true, transparent: true, opacity: 0.06 }));
+  state.solid = new THREE.Mesh(geom, new THREE.MeshStandardMaterial({ color: vid ? GEM_COLORS[0] : F13_COLOR, roughness: 0.7, metalness: 0 }));
+  state.ghost = new THREE.Mesh(geom, new THREE.MeshBasicMaterial({ color: 0xd9e6df, wireframe: true, transparent: true, opacity: 0.07 }));
   state.group.add(state.solid, state.ghost);
 
   // plates
@@ -125,7 +131,7 @@ async function showModel(vid) {
     if (!shapes.length) return;
     const g = new THREE.ExtrudeGeometry(shapes, { depth: thick, bevelEnabled: false, curveSegments: 1 });
     g.rotateX(Math.PI / 2); // shape (x, y) -> world (x, z); extrusion goes down -y
-    const mat = new THREE.MeshStandardMaterial({ color: layerColor(i / Math.max(1, shown.length - 1)), roughness: 0.6 });
+    const mat = new THREE.MeshStandardMaterial({ color: layerColor(i / Math.max(1, shown.length - 1), i), roughness: 0.7 });
     const p = new THREE.Mesh(g, mat);
     p.position.set(o.xmin, 0, -o.ymax);
     p.userData = { z: l.z_mm + o.zmin, i, layer: l, svgIndex: i, base: mat.color.clone() };
@@ -202,7 +208,8 @@ function frameModel({ W, D, H }) {
   const size = Math.max(W, D, H);
   grid.scale.setScalar(size * 2.2);
   controls.target.set(0, H * 0.75, 0);
-  camera.position.set(size * 1.6, H * 1.3 + size * 0.5, size * 1.9);
+  const back = Math.max(1, 1.3 / camera.aspect); // tall, narrow screens need the camera further out
+  camera.position.set(size * 1.6 * back, H * 1.3 + size * 0.5 * back, size * 1.9 * back);
   camera.near = size / 200; camera.far = size * 50; camera.updateProjectionMatrix();
 }
 
@@ -234,12 +241,12 @@ function selectPlate(i) {
   if (prev) prev.material.emissive.setHex(0x000000);
   state.selected = i;
   const p = state.plates[i];
-  p.material.emissive.setHex(0x553311);
+  p.material.emissive.setHex(0x9a1810); // laser-cut red marks the layer in hand
   const l = p.userData.layer;
   $("layersvg").innerHTML = state.layerSvgs[p.userData.svgIndex].replace(/width="[^"]*mm" height="[^"]*mm"/, "");
-  $("layerinfo").textContent = `Layer ${l.index + 1} of ${state.man.layer_count} · z = ${l.z_mm.toFixed(2)} mm · ` +
-    `${(l.area_mm2 / 100).toFixed(1)} cm² · ${l.regions} region${l.regions === 1 ? "" : "s"} · ` +
-    `${state.man.bbox_mm.W.toFixed(1)} × ${state.man.bbox_mm.D.toFixed(1)} mm frame`;
+  $("layerinfo").innerHTML = `<b>Layer ${l.index + 1} of ${state.man.layer_count}</b>, ${l.z_mm.toFixed(2)} mm up. ` +
+    `${(l.area_mm2 / 100).toFixed(1)} cm² in ${l.regions} region${l.regions === 1 ? "" : "s"}, ` +
+    `cut from a ${state.man.bbox_mm.W.toFixed(1)} × ${state.man.bbox_mm.D.toFixed(1)} mm sheet.`;
 }
 
 // ---------- panels ----------
@@ -276,7 +283,9 @@ function renderNotes() {
 }
 
 // ---------- Gemini route: variants, the compare table, side by side ----------
-const GEM_COLORS = [0x45c7ff, 0x9b7bff, 0x3ccf91, 0xf2b84b, 0xff5dc8, 0x7fe0d0];
+// F13 is birch; Gemini variants are acrylic tints that read on the green mat (no greens)
+const F13_COLOR = 0xd8b47f;
+const GEM_COLORS = [0x9cc6e4, 0xc0a8f0, 0xf2d36b, 0xf0a8cc, 0xf4f6f2, 0x86dcd0];
 const gemColor = (i) => GEM_COLORS[i % GEM_COLORS.length];
 const hex = (c) => `#${c.toString(16).padStart(6, "0")}`;
 const doneVariants = () => state.variants.filter((v) => v.status === "done");
@@ -316,7 +325,7 @@ function renderCompare() {
   const vol = (m) => (m ? `${(m.volume_mm3 / 1000).toFixed(1)} cm³` : "–");
   const f13 = { bbox: res.spec?.bbox_mm, mesh: res.mesh };
   const rows = [`<tr class="pick${state.model ? "" : " on"}" data-v="">
-      <td><span class="sw" style="background:#ff7a45"></span>F13<span class="src">F13 drawings → solid</span></td>
+      <td><span class="sw" style="background:#d8b47f"></span>F13<span class="src">F13 drawings → solid</span></td>
       <td class="num">${sz(f13.bbox)}</td><td class="num">${vol(f13.mesh)}</td><td class="num">1.00</td><td class="num">${res.seconds ?? "–"} s</td></tr>`];
   let k = 0;
   for (const v of state.variants) {
@@ -345,7 +354,7 @@ function renderCompare() {
 async function buildCompare() {
   const id = state.id, res = state.res;
   if (!id) return;
-  const items = [{ key: "f13", url: `/runs/${id}/mesh.glb`, color: 0xff7a45, name: "F13", sub: `${res.seconds ?? "?"} s` }];
+  const items = [{ key: "f13", url: `/runs/${id}/mesh.glb`, color: F13_COLOR, name: "F13", sub: `${res.seconds ?? "?"} s` }];
   doneVariants().forEach((v, i) => items.push({ key: v.id, url: `/runs/${id}/variants/${v.id}/mesh.glb`, color: gemColor(i),
     name: `Gemini · ${v.inputs.join(" + ") || "words only"}`, sub: v.agreement ? `IoU with F13 ${v.agreement.iou.toFixed(2)}` : "" }));
   const key = id + "|" + items.map((it) => it.key).join(",");
@@ -531,15 +540,17 @@ document.addEventListener("paste", (e) => {
   if (fs.length) { e.preventDefault(); addPhotos(fs); }
 });
 
-async function generate() {
+async function generate(lineage = null) {
   const description = $("desc").value.trim();
   const n = state.images.length;
   if (!description && !n) return;
   $("go").disabled = true;
   $("log").innerHTML = "";
+  if (lineage) log(`Change by voice: ${lineage.change || "new description"}`);
   const photos = n === 1 ? "your photo" : `${n} photos`;
   log(n ? (description ? `“${description}” + ${photos}` : photos) : `“${description}”`);
   const body = { description };
+  if (lineage) Object.assign(body, lineage);
   if (n) body.images = state.images.map((p) => ({ image: p.src, view: p.view || null }));
   if (+$("height").value) body.height_mm = +$("height").value;
   if (+$("layerh").value) body.layer_mm = +$("layerh").value;
@@ -643,11 +654,12 @@ async function refreshRuns() {
   const runs = await (await fetch("/api/runs")).json();
   // dev mode also lists failed and running runs, so their F13 calls can be inspected
   $("runs").innerHTML = runs.filter((r) => state.dev || hasModel(r)).map((r) =>
-    `<div class="run${r.id === state.id || r.id === state.devRun ? " sel" : ""}" data-id="${r.id}" data-model="${hasModel(r) ? 1 : 0}">` +
+    `<div class="run${r.id === state.id || r.id === state.devRun ? " sel" : ""}" role="button" tabindex="0" data-id="${r.id}" data-model="${hasModel(r) ? 1 : 0}">` +
     (r.thumb ? `<img src="/runs/${r.id}/${r.thumb}" alt="">` : `<img alt="" src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='4' height='3'/%3E">`) +
     `<div>${state.dev ? `<span class="st ${r.status}">${esc(r.status || "")}</span> ` : ""}${esc(r.description || r.id)}</div></div>`).join("");
   document.querySelectorAll(".run").forEach((e) => {
     e.onclick = () => (e.dataset.model === "1" ? loadRun(e.dataset.id) : setDevRun(e.dataset.id));
+    e.onkeydown = (ev) => { if (ev.key === "Enter" || ev.key === " ") { ev.preventDefault(); e.onclick(); } };
   });
   return runs;
 }
@@ -782,10 +794,130 @@ $("devlist").addEventListener("toggle", (e) => {
 
 function esc(s) { return String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c])); }
 
-$("go").onclick = generate;
+$("go").onclick = () => generate();
 $("desc").addEventListener("keydown", (e) => { if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) generate(); });
-$("ideas").innerHTML = IDEAS.map((i) => `<span class="chip">${i}</span>`).join("");
-$("ideas").querySelectorAll(".chip").forEach((c) => { c.onclick = () => { $("desc").value = c.textContent; }; });
+$("ideas").innerHTML = IDEAS.map((i) => `<button type="button" class="chip">${i}</button>`).join("");
+$("ideas").querySelectorAll(".chip").forEach((c) => { c.onclick = () => { $("desc").value = c.textContent; $("desc").focus(); }; });
+
+// ---------- voice: Gradium speech to text, through /api/speech ----------
+// Recorded with MediaRecorder, then decoded and resampled here to 24 kHz mono WAV: Gradium
+// takes WAV, PCM or Ogg Opus, not the WebM most browsers record.
+const WAV_RATE = 24000;
+let recording = null;
+
+async function startRecording(btn) {
+  const stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true } });
+  const rec = new MediaRecorder(stream);
+  const chunks = [];
+  rec.ondataavailable = (e) => { if (e.data.size) chunks.push(e.data); };
+  const done = new Promise((res) => { rec.onstop = () => res(new Blob(chunks, { type: rec.mimeType })); });
+  const ctx = new AudioContext();
+  const an = ctx.createAnalyser();
+  an.fftSize = 512;
+  ctx.createMediaStreamSource(stream).connect(an);
+  const buf = new Uint8Array(an.fftSize);
+  let raf = 0;
+  const meter = () => {
+    an.getByteTimeDomainData(buf);
+    let peak = 0;
+    for (const v of buf) peak = Math.max(peak, Math.abs(v - 128));
+    btn.style.setProperty("--lvl", Math.min(1, peak / 48).toFixed(2));
+    raf = requestAnimationFrame(meter);
+  };
+  meter();
+  const limit = setTimeout(finishRecording, 60000); // one minute is plenty for one object
+  rec.start();
+  return {
+    btn,
+    async stop() {
+      clearTimeout(limit);
+      cancelAnimationFrame(raf);
+      btn.style.removeProperty("--lvl");
+      rec.stop();
+      const blob = await done;
+      stream.getTracks().forEach((t) => t.stop());
+      ctx.close();
+      return blob;
+    },
+  };
+}
+
+async function toWav(blob) {
+  const ac = new AudioContext();
+  const decoded = await ac.decodeAudioData(await blob.arrayBuffer());
+  ac.close();
+  const off = new OfflineAudioContext(1, Math.max(1, Math.ceil(decoded.duration * WAV_RATE)), WAV_RATE);
+  const src = off.createBufferSource();
+  src.buffer = decoded;
+  src.connect(off.destination); // a mono destination downmixes stereo microphones
+  src.start();
+  const pcm = (await off.startRendering()).getChannelData(0);
+  const v = new DataView(new ArrayBuffer(44 + pcm.length * 2));
+  const tag = (o, s) => { for (let i = 0; i < s.length; i++) v.setUint8(o + i, s.charCodeAt(i)); };
+  tag(0, "RIFF"); v.setUint32(4, 36 + pcm.length * 2, true); tag(8, "WAVE");
+  tag(12, "fmt "); v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true);
+  v.setUint32(24, WAV_RATE, true); v.setUint32(28, WAV_RATE * 2, true); v.setUint16(32, 2, true); v.setUint16(34, 16, true);
+  tag(36, "data"); v.setUint32(40, pcm.length * 2, true);
+  for (let i = 0; i < pcm.length; i++) v.setInt16(44 + i * 2, Math.max(-1, Math.min(1, pcm[i])) * 0x7fff, true);
+  return new Blob([v], { type: "audio/wav" });
+}
+
+function setTalk(btn, text, cls = "") {
+  btn.classList.remove("rec", "busy");
+  if (cls) btn.classList.add(cls);
+  btn.querySelector(".lbl").textContent = text;
+}
+
+async function toggleTalk(btn, mode) {
+  if (recording) { if (recording.btn === btn) finishRecording(); return; }
+  if (mode === "change" && !state.id) return;
+  try {
+    recording = await startRecording(btn);
+  } catch (e) {
+    log(e.name === "NotAllowedError" ? "The microphone is blocked. Allow it for this site in the browser, then try again."
+      : e.name === "NotFoundError" ? "No microphone found. Plug one in, then try again." : `Microphone: ${e.message}`, "err");
+    return;
+  }
+  Object.assign(recording, { mode, base: state.id, baseH: state.res?.spec?.bbox_mm?.H });
+  setTalk(btn, "Stop and use it", "rec");
+  (mode === "change" ? $("talkDescribe") : $("talkChange")).disabled = true;
+}
+
+async function finishRecording() {
+  const r = recording;
+  if (!r) return;
+  recording = null;
+  setTalk(r.btn, "Reading what you said", "busy");
+  r.btn.disabled = true;
+  try {
+    const wav = await toWav(await r.stop());
+    const q = r.mode === "change" ? `?base=${encodeURIComponent(r.base)}` : "";
+    const resp = await fetch(`/api/speech${q}`, { method: "POST", headers: { "Content-Type": "audio/wav" }, body: wav });
+    if (!resp.ok) throw new Error((await resp.json().catch(() => null))?.detail || `${resp.status} ${resp.statusText}`);
+    const v = await resp.json();
+    if (v.transcript) log(`You said: “${v.transcript}”`);
+    if (!v.understood) { log(v.reply || "Say what the object is and its shape.", "q"); return; }
+    $("desc").value = v.description;
+    if (v.height_mm) $("height").value = Math.round(v.height_mm);
+    if (r.mode === "change") {
+      // keep the size unless the change was about size, so only what was asked for changes
+      if (!v.height_mm && r.baseH) $("height").value = Math.round(r.baseH);
+      generate({ parent: r.base, change: v.change || "" });
+    } else {
+      log("Description filled in. Check it, then Generate.");
+      $("desc").focus();
+    }
+  } catch (e) {
+    log(`Voice input failed: ${e.message}`, "err");
+  } finally {
+    setTalk(r.btn, r.btn.dataset.label);
+    $("talkDescribe").disabled = false;
+    $("talkChange").disabled = !state.id;
+  }
+}
+
+$("talkDescribe").onclick = () => toggleTalk($("talkDescribe"), "describe");
+$("talkChange").onclick = () => toggleTalk($("talkChange"), "change");
 
 // ---------- loop ----------
 function tick(now) {

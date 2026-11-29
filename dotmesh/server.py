@@ -11,7 +11,7 @@ import zipfile
 from pathlib import Path
 from typing import Literal
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, model_validator
@@ -19,7 +19,9 @@ from pydantic import BaseModel, Field, model_validator
 from . import gemini_route
 from .config import ROOT, get_settings
 from .espresso import reference_image
+from .llm.gemini import get_llm
 from .pipeline import NeedsInput, new_run_dir, request_more, run, submit_choice
+from .speech import SpeechError, transcribe
 
 settings = get_settings()
 settings.runs_dir.mkdir(parents=True, exist_ok=True)
@@ -38,6 +40,9 @@ class GenerateRequest(BaseModel):
     layer_mm: float | None = Field(default=None, gt=0, le=50)
     # a reference photo of the user's own object, as a data URL (data:image/...;base64,...)
     image: str | None = Field(default=None, max_length=36_000_000)
+    # set when a spoken change made this run from an earlier one
+    parent: str | None = Field(default=None, max_length=200)
+    change: str | None = Field(default=None, max_length=120)
     # or several: one per side Espresso cannot draw well (front, side, top)
     images: list[PhotoIn] = Field(default=[], max_length=3)
     # also build it the Gemini way from these pictures (see gemini_route.py); None: don't
@@ -96,6 +101,9 @@ async def generate(req: GenerateRequest):
         views.append(p.view)
     rd = new_run_dir(settings, req.description or "from photo")
     (rd / "status.json").write_text(json.dumps({"stage": "queued", "message": "starting", "events": []}))
+    if req.parent:
+        _run_dir(req.parent)  # 404 for an unknown parent
+        (rd / "lineage.json").write_text(json.dumps({"parent": req.parent, "change": req.change or ""}))
 
     async def job():
         try:
@@ -108,6 +116,38 @@ async def generate(req: GenerateRequest):
 
     _tasks[rd.name] = asyncio.create_task(job())
     return {"id": rd.name}
+
+
+MAX_AUDIO = 16_000_000  # about 5 minutes of 24 kHz 16-bit mono WAV
+
+
+@app.post("/api/speech")
+async def speech(request: Request, base: str | None = None):
+    """Raw WAV body -> what was said, read as a new object or, with base=<run id>, as a change
+    to that run's object. The browser fills the form with the answer; it does not start a run."""
+    if not settings.gradium_api_key:
+        raise HTTPException(503, "Voice input needs GRADIUM_API_KEY in .env.")
+    wav = await request.body()
+    if len(wav) > MAX_AUDIO:
+        raise HTTPException(413, "That recording is too long. Keep it under five minutes.")
+    if len(wav) < 2_000:
+        raise HTTPException(400, "No sound was recorded. Check the microphone and try again.")
+    current = None
+    if base:
+        d = _run_dir(base)
+        res = json.loads((d / "result.json").read_text()) if (d / "result.json").exists() else {}
+        spec = res.get("spec") or {}
+        current = {"description": res.get("description") or spec.get("object_phrase", ""),
+                   "object": spec.get("object_phrase", ""), "size_mm": spec.get("bbox_mm")}
+    try:
+        transcript = await transcribe(wav, settings)
+    except SpeechError as e:
+        raise HTTPException(502, str(e)) from e
+    if not transcript:
+        return {"transcript": "", "understood": False,
+                "reply": "No words came through. Speak closer to the microphone and try again."}
+    v = await get_llm(settings).voice(transcript, current)
+    return {"transcript": transcript, **v.model_dump()}
 
 
 class ChoiceRequest(BaseModel):

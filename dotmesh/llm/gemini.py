@@ -24,6 +24,14 @@ class Verdict(BaseModel):
     reason: str = ""
 
 
+class VoiceInput(BaseModel):
+    understood: bool
+    description: str = ""
+    height_mm: float | None = None
+    change: str = ""
+    reply: str = ""
+
+
 def _json(text: str) -> dict:
     t = (text or "").strip()
     if t.startswith("```"):
@@ -119,6 +127,24 @@ class GeminiLLM:
                            problems=[str(p) for p in d.get("problems", [])], reason=str(d.get("reason", "")))
         except ValueError:
             return Verdict(passed=False, reason=f"judge reply was not JSON: {text[:200]}")
+
+    async def voice(self, transcript: str, current: dict | None) -> VoiceInput:
+        """Speech transcript -> description (+ height) for a new object, or the current object's
+        description with the spoken change applied. Uses the fast model: a person is waiting."""
+        user = prompts.VOICE_USER.format(transcript=transcript,
+                                         current=json.dumps(current) if current else "none")
+        text = await self._generate(self._s.gemini_judge_model, prompts.VOICE, [user])
+        try:
+            v = VoiceInput(**_json(text))
+        except (ValueError, ValidationError):
+            return VoiceInput(understood=False, reply="That could not be turned into an object. Say what it is and its shape.")
+        v.description = v.description.strip()[:300]
+        if v.understood and len(v.description) < 2:
+            v.understood = False
+            v.reply = v.reply or "Say what the object is and its shape."
+        if v.height_mm is not None and not 0 < v.height_mm <= 2000:
+            v.height_mm = None
+        return v
 
 
     async def sections(self, spec: ShapeSpec, pictures: list[tuple[str, bytes, str]],
