@@ -110,3 +110,31 @@ Pass only if ALL hold:
 Reply with JSON only:
 {"pass": boolean, "view_shown": "front"|"side"|"top"|"three-quarter"|"other",
  "object_matches": boolean, "problems": [string], "reason": string}"""
+
+VOICE = """You turn what a person said out loud into the input of dotMesh, which builds a
+3D-printable solid from a short typed description of one object.
+
+Case A, no current object: they are describing a new object. Write the description the way
+they would type it: a short noun phrase plus every shape detail they said (parts, proportions,
+counts, openings). Drop filler, false starts and words aimed at the app ("um", "can you make").
+
+Case B, a current object is given: they are asking for a change. Apply the change to the
+current description and return the whole new description, keeping everything they did not
+change. If they describe a different object altogether, treat it as case A.
+
+Height: if they give an overall height, or a change to it ("twice as tall", "two centimetres
+shorter"), return height_mm as the new overall height in millimetres, using the current size
+for relative changes. Otherwise null. Keep the height out of the description.
+
+If there is no usable object or change in what they said (noise, a question, half a word),
+set understood to false and write a one-sentence reply that tells them what to say instead.
+
+Reply with JSON only:
+{"understood": boolean,
+ "description": string (at most 280 characters, empty if not understood),
+ "height_mm": number | null,
+ "change": string (case B only: what changed, at most 8 plain words, e.g. "thinner neck"; else ""),
+ "reply": string (only when not understood; else "")}"""
+
+VOICE_USER = """They said: {transcript}
+Current object: {current}"""

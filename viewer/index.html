@@ -95,8 +95,8 @@
   .hud .seg button:first-child { border-radius: var(--r-sm) 0 0 var(--r-sm); }
   .hud .seg button:last-child { border-radius: 0 var(--r-sm) var(--r-sm) 0; border-left: 0; }
   .hud label { display: flex; align-items: center; gap: 8px; font-size: 12.5px; color: var(--graphite); white-space: nowrap; }
-  .hud input[type=range] { width: 140px; accent-color: var(--mat); padding: 0; border: 0; background: none; }
-  .hud .grow { flex: 1; min-width: 160px; }
+  .hud input[type=range] { width: 110px; accent-color: var(--mat); padding: 0; border: 0; background: none; }
+  .hud .grow { flex: 1; min-width: 120px; }
 
   .pics { display: grid; gap: 10px; }
   .pics figure { margin: 0; background: #fff; border: 1px solid var(--rule); border-radius: var(--r-sm); overflow: hidden; }
@@ -121,6 +121,18 @@
   .badge.ok { color: var(--ok); }
   .badge.best_effort { color: var(--warn); }
   .badge.failed { color: var(--bad); }
+  /* voice: the dot turns laser red while recording, and the fill follows your voice level */
+  .talk { position: relative; overflow: hidden; display: inline-flex; align-items: center; justify-content: center; gap: 8px; }
+  .talk::before { content: ""; position: absolute; inset: 0; background: rgba(224,36,27,.14); transform-origin: left;
+    transform: scaleX(var(--lvl, 0)); transition: transform 90ms linear; }
+  .talk > span { position: relative; }
+  .talk .dot { width: 9px; height: 9px; border-radius: 50%; border: 1.5px solid currentColor; flex: none; }
+  .talk.rec { border-color: var(--cut); }
+  .talk.rec .dot { background: var(--cut); border-color: var(--cut); }
+  .talk.busy { cursor: progress; }
+  #talkDescribe { width: 100%; margin-top: 8px; }
+  .title .lineage { display: block; margin-top: 3px; color: var(--field); }
+  @media (prefers-reduced-motion: reduce) { .talk::before { transition: none; } }
   .notes { font-size: 12.5px; color: var(--graphite); padding-left: 16px; margin: 6px 0 0; }
 
   /* dev mode */
@@ -200,6 +212,7 @@
   <aside class="left">
     <h2>Make something</h2>
     <textarea id="desc" placeholder="a ceramic vase with a narrow neck" aria-label="Describe an object"></textarea>
+    <button type="button" class="ghost talk" id="talkDescribe" data-label="Describe it out loud"><span class="dot"></span><span class="lbl">Describe it out loud</span></button>
     <label class="photo" id="photoBox" title="Drop, paste or pick a photo of your own object">
       <input id="photo" type="file" accept="image/png,image/jpeg,image/webp,image/*">
       <img id="photoPrev" alt="your reference photo" hidden>
@@ -232,6 +245,8 @@
       <label>Explode <input id="explode" type="range" min="1" max="4" step="0.01" value="1.6"></label>
       <label class="grow">Build <input id="build" type="range" min="0" max="1" step="1" value="1" style="width:100%"></label>
       <button class="ghost" id="play">Play</button>
+      <button type="button" class="ghost talk" id="talkChange" data-label="Change by voice" disabled
+        title="Say a change, like “make the neck thinner” or “twice as tall”"><span class="dot"></span><span class="lbl">Change by voice</span></button>
     </div>
   </main>
 

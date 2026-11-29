@@ -77,6 +77,10 @@ async function loadRun(id) {
   $("empty").style.display = "none";
   $("title").innerHTML = `<b>${esc(res.spec.object_phrase)}</b>${res.spec.bbox_mm.W.toFixed(0)} × ${res.spec.bbox_mm.D.toFixed(0)} × ${res.spec.bbox_mm.H.toFixed(0)} mm, ${man.layer_count} layers of ${man.layer_height_mm} mm<span class="badge ${res.status}">${res.status.replace("_", " ")}</span>`;
   document.querySelectorAll(".run").forEach((e) => e.classList.toggle("sel", e.dataset.id === id));
+  fetch(`/runs/${id}/lineage.json`).then((r) => (r.ok ? r.json() : null)).then((l) => {
+    if (l && state.id === id) $("title").insertAdjacentHTML("beforeend", `<span class="lineage">Changed by voice: ${esc(l.change || "new description")}</span>`);
+  }).catch(() => {});
+  $("talkChange").disabled = !!recording;
   renderPanels(res, man);
 
   const { W, D, H } = man.bbox_mm;
@@ -271,13 +275,15 @@ document.addEventListener("paste", (e) => {
   if (f) { e.preventDefault(); setPhoto(f); }
 });
 
-async function generate() {
+async function generate(lineage = null) {
   const description = $("desc").value.trim();
   if (!description && !state.image) return;
   $("go").disabled = true;
   $("log").innerHTML = "";
+  if (lineage) log(`Change by voice: ${lineage.change || "new description"}`);
   log(state.image ? (description ? `“${description}” + your photo` : "your photo") : `“${description}”`);
   const body = { description };
+  if (lineage) Object.assign(body, lineage);
   if (state.image) body.image = state.image;
   if (+$("height").value) body.height_mm = +$("height").value;
   if (+$("layerh").value) body.layer_mm = +$("layerh").value;
@@ -467,10 +473,130 @@ $("devlist").addEventListener("toggle", (e) => {
 
 function esc(s) { return String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c])); }
 
-$("go").onclick = generate;
+$("go").onclick = () => generate();
 $("desc").addEventListener("keydown", (e) => { if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) generate(); });
 $("ideas").innerHTML = IDEAS.map((i) => `<button type="button" class="chip">${i}</button>`).join("");
 $("ideas").querySelectorAll(".chip").forEach((c) => { c.onclick = () => { $("desc").value = c.textContent; $("desc").focus(); }; });
+
+// ---------- voice: Gradium speech to text, through /api/speech ----------
+// Recorded with MediaRecorder, then decoded and resampled here to 24 kHz mono WAV: Gradium
+// takes WAV, PCM or Ogg Opus, not the WebM most browsers record.
+const WAV_RATE = 24000;
+let recording = null;
+
+async function startRecording(btn) {
+  const stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true } });
+  const rec = new MediaRecorder(stream);
+  const chunks = [];
+  rec.ondataavailable = (e) => { if (e.data.size) chunks.push(e.data); };
+  const done = new Promise((res) => { rec.onstop = () => res(new Blob(chunks, { type: rec.mimeType })); });
+  const ctx = new AudioContext();
+  const an = ctx.createAnalyser();
+  an.fftSize = 512;
+  ctx.createMediaStreamSource(stream).connect(an);
+  const buf = new Uint8Array(an.fftSize);
+  let raf = 0;
+  const meter = () => {
+    an.getByteTimeDomainData(buf);
+    let peak = 0;
+    for (const v of buf) peak = Math.max(peak, Math.abs(v - 128));
+    btn.style.setProperty("--lvl", Math.min(1, peak / 48).toFixed(2));
+    raf = requestAnimationFrame(meter);
+  };
+  meter();
+  const limit = setTimeout(finishRecording, 60000); // one minute is plenty for one object
+  rec.start();
+  return {
+    btn,
+    async stop() {
+      clearTimeout(limit);
+      cancelAnimationFrame(raf);
+      btn.style.removeProperty("--lvl");
+      rec.stop();
+      const blob = await done;
+      stream.getTracks().forEach((t) => t.stop());
+      ctx.close();
+      return blob;
+    },
+  };
+}
+
+async function toWav(blob) {
+  const ac = new AudioContext();
+  const decoded = await ac.decodeAudioData(await blob.arrayBuffer());
+  ac.close();
+  const off = new OfflineAudioContext(1, Math.max(1, Math.ceil(decoded.duration * WAV_RATE)), WAV_RATE);
+  const src = off.createBufferSource();
+  src.buffer = decoded;
+  src.connect(off.destination); // a mono destination downmixes stereo microphones
+  src.start();
+  const pcm = (await off.startRendering()).getChannelData(0);
+  const v = new DataView(new ArrayBuffer(44 + pcm.length * 2));
+  const tag = (o, s) => { for (let i = 0; i < s.length; i++) v.setUint8(o + i, s.charCodeAt(i)); };
+  tag(0, "RIFF"); v.setUint32(4, 36 + pcm.length * 2, true); tag(8, "WAVE");
+  tag(12, "fmt "); v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true);
+  v.setUint32(24, WAV_RATE, true); v.setUint32(28, WAV_RATE * 2, true); v.setUint16(32, 2, true); v.setUint16(34, 16, true);
+  tag(36, "data"); v.setUint32(40, pcm.length * 2, true);
+  for (let i = 0; i < pcm.length; i++) v.setInt16(44 + i * 2, Math.max(-1, Math.min(1, pcm[i])) * 0x7fff, true);
+  return new Blob([v], { type: "audio/wav" });
+}
+
+function setTalk(btn, text, cls = "") {
+  btn.classList.remove("rec", "busy");
+  if (cls) btn.classList.add(cls);
+  btn.querySelector(".lbl").textContent = text;
+}
+
+async function toggleTalk(btn, mode) {
+  if (recording) { if (recording.btn === btn) finishRecording(); return; }
+  if (mode === "change" && !state.id) return;
+  try {
+    recording = await startRecording(btn);
+  } catch (e) {
+    log(e.name === "NotAllowedError" ? "The microphone is blocked. Allow it for this site in the browser, then try again."
+      : e.name === "NotFoundError" ? "No microphone found. Plug one in, then try again." : `Microphone: ${e.message}`, "err");
+    return;
+  }
+  Object.assign(recording, { mode, base: state.id, baseH: state.res?.spec?.bbox_mm?.H });
+  setTalk(btn, "Stop and use it", "rec");
+  (mode === "change" ? $("talkDescribe") : $("talkChange")).disabled = true;
+}
+
+async function finishRecording() {
+  const r = recording;
+  if (!r) return;
+  recording = null;
+  setTalk(r.btn, "Reading what you said", "busy");
+  r.btn.disabled = true;
+  try {
+    const wav = await toWav(await r.stop());
+    const q = r.mode === "change" ? `?base=${encodeURIComponent(r.base)}` : "";
+    const resp = await fetch(`/api/speech${q}`, { method: "POST", headers: { "Content-Type": "audio/wav" }, body: wav });
+    if (!resp.ok) throw new Error((await resp.json().catch(() => null))?.detail || `${resp.status} ${resp.statusText}`);
+    const v = await resp.json();
+    if (v.transcript) log(`You said: “${v.transcript}”`);
+    if (!v.understood) { log(v.reply || "Say what the object is and its shape.", "q"); return; }
+    $("desc").value = v.description;
+    if (v.height_mm) $("height").value = Math.round(v.height_mm);
+    if (r.mode === "change") {
+      // keep the size unless the change was about size, so only what was asked for changes
+      if (!v.height_mm && r.baseH) $("height").value = Math.round(r.baseH);
+      generate({ parent: r.base, change: v.change || "" });
+    } else {
+      log("Description filled in. Check it, then Generate.");
+      $("desc").focus();
+    }
+  } catch (e) {
+    log(`Voice input failed: ${e.message}`, "err");
+  } finally {
+    setTalk(r.btn, r.btn.dataset.label);
+    $("talkDescribe").disabled = false;
+    $("talkChange").disabled = !state.id;
+  }
+}
+
+$("talkDescribe").onclick = () => toggleTalk($("talkDescribe"), "describe");
+$("talkChange").onclick = () => toggleTalk($("talkChange"), "change");
 
 // ---------- loop ----------
 function tick(now) {

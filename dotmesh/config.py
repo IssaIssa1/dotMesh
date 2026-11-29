@@ -33,6 +33,10 @@ class Settings:
 
     runs_dir: Path
 
+    gradium_api_key: str = ""
+    gradium_base_url: str = "https://api.gradium.ai/api"
+    gradium_language: str = "en"
+
 
 def get_settings() -> Settings:
     def path(name: str, default: str) -> Path:
@@ -53,4 +57,7 @@ def get_settings() -> Settings:
         gemini_judge_model=_get("GEMINI_JUDGE_MODEL", "gemini-3.8-flash"),
         gemini_critic_model=_get("GEMINI_CRITIC_MODEL", "gemini-3.1-pro-preview"),
         runs_dir=path("RUNS_DIR", "runs"),
+        gradium_api_key=_get("GRADIUM_API_KEY"),
+        gradium_base_url=_get("GRADIUM_BASE_URL", "https://api.gradium.ai/api").rstrip("/"),
+        gradium_language=_get("GRADIUM_LANGUAGE", "en"),
     )
