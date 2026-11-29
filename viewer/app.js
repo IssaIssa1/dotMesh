@@ -4,8 +4,6 @@ import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
 import { toCreasedNormals } from "three/addons/utils/BufferGeometryUtils.js";
 
 const $ = (id) => document.getElementById(id);
-const IDEAS = ["a ceramic vase with a narrow neck", "a chess pawn", "a star-shaped cookie cutter",
-  "a gear with twelve teeth", "a wine glass", "a table lamp shade"];
 const MAX_PLATES = 320; // performance cap; thinner layers are subsampled for display only
 
 // ---------- scene ----------
@@ -390,7 +388,8 @@ function renderNotes() {
   const v = state.model && state.variants.find((x) => x.id === state.model);
   const notes = v ? [v.gemini_notes ? `Gemini: ${v.gemini_notes}` : "", ...(v.notes || [])].filter(Boolean)
     : [...(state.res.notes || []), ...(state.res.best_effort || [])];
-  $("meta").innerHTML = notes.length ? `<h2>Notes</h2><ul class="notes">${notes.map((n) => `<li>${esc(n)}</li>`).join("")}</ul>` : "";
+  $("meta").innerHTML = notes.length ? `<details class="adv"><summary>Notes (${notes.length})</summary>` +
+    `<ul class="notes">${notes.map((n) => `<li>${esc(n)}</li>`).join("")}</ul></details>` : "";
 }
 
 // ---------- Gemini route: variants, the compare table, side by side ----------
@@ -435,29 +434,30 @@ function renderCompare() {
   const sz = (b) => b ? `${b.W.toFixed(0)}×${b.D.toFixed(0)}×${b.H.toFixed(0)}` : "–";
   const vol = (m) => (m ? `${(m.volume_mm3 / 1000).toFixed(1)} cm³` : "–");
   const f13 = { bbox: res.spec?.bbox_mm, mesh: res.mesh };
-  const rows = [`<tr class="pick${state.model ? "" : " on"}" data-v="">
-      <td><span class="sw" style="background:#d8b47f"></span>F13<span class="src">F13 drawings → solid</span></td>
-      <td class="num">${sz(f13.bbox)}</td><td class="num">${vol(f13.mesh)}</td><td class="num">1.00</td><td class="num">${res.seconds ?? "–"} s</td></tr>`];
+  const stats = (b, m, iou, sec, iouTitle = "") => `<div class="rs"><b>${sz(b)}</b> mm · ${vol(m)} · ` +
+    `<span title="${iouTitle || "volume overlap with the F13 solid"}">IoU ${iou}</span> · ${sec ?? "–"} s</div>`;
+  const rows = [`<div class="route pick${state.model ? "" : " on"}" data-v="">
+      <div class="rh"><span class="sw" style="background:#d8b47f"></span><b>F13</b><span class="src">F13 drawings → solid</span></div>
+      ${stats(f13.bbox, f13.mesh, "1.00", res.seconds)}</div>`];
   let k = 0;
   for (const v of state.variants) {
     const color = v.status === "done" ? hex(gemColor(k++)) : "transparent";
     const src = `${v.inputs.length ? v.inputs.join(" + ") : "words only"}${v.missing?.length ? ` (not in run: ${v.missing.join(", ")})` : ""}`;
+    const head = `<div class="rh"><span class="sw" style="background:${color}"></span><b>Gemini</b><span class="src" title="${esc(src)}">${esc(src)}</span></div>`;
     if (v.status !== "done") {
-      rows.push(`<tr><td><span class="sw" style="background:${color}"></span>Gemini<span class="src">${esc(src)}</span></td>
-        <td colspan="4" class="${v.status === "failed" ? "err" : "wait"}">${esc(v.status === "failed" ? v.message || "failed" : `${v.message || "running"}…`)}</td></tr>`);
+      rows.push(`<div class="route">${head}<div class="rs ${v.status === "failed" ? "err" : "wait"}">` +
+        `${esc(v.status === "failed" ? v.message || "failed" : `${v.message || "running"}…`)}</div></div>`);
       continue;
     }
     const ag = v.agreement;
-    rows.push(`<tr class="pick${state.model === v.id ? " on" : ""}" data-v="${esc(v.id)}">
-      <td><span class="sw" style="background:${color}"></span>Gemini<span class="src">${esc(src)}</span></td>
-      <td class="num">${sz(v.bbox_mm)}</td><td class="num">${vol(v.mesh)}</td>
-      <td class="num" title="${ag ? `volume overlap with the F13 solid (${esc(ag.orientation)}); volume ${ag.volume_ratio}× F13's` : ""}">${ag ? ag.iou.toFixed(2) : "–"}</td>
-      <td class="num">${v.seconds} s</td></tr>`);
+    rows.push(`<div class="route pick${state.model === v.id ? " on" : ""}" data-v="${esc(v.id)}">${head}` +
+      stats(v.bbox_mm, v.mesh, ag ? ag.iou.toFixed(2) : "–", v.seconds,
+        ag ? `volume overlap with the F13 solid (${esc(ag.orientation)}); volume ${ag.volume_ratio}× F13's` : "") + `</div>`);
   }
-  $("cmp").innerHTML = `<table class="cmp"><tr><th>Route</th><th>W×D×H mm</th><th>Volume</th><th title="volume IoU with the F13 solid">IoU F13</th><th>Time</th></tr>${rows.join("")}</table>` +
+  $("cmp").innerHTML = rows.join("") +
     `<div class="cmpbar"><button class="ghost${state.mode === "compare" ? " on" : ""}" id="cmpShow" ${doneVariants().length ? "" : "disabled"}>Side by side</button></div>` +
-    (state.variants.length ? "" : `<div class="gemhint">No Gemini variant yet: tick pictures on the left and press “Run on this object”.</div>`);
-  $("cmp").querySelectorAll("tr.pick").forEach((tr) => { tr.onclick = () => showModel(tr.dataset.v || null); });
+    (state.variants.length ? "" : `<div class="gemhint">No Gemini variant yet: open “Gemini route” on the left, tick pictures and press “Run on this object”.</div>`);
+  $("cmp").querySelectorAll(".route.pick").forEach((el) => { el.onclick = () => showModel(el.dataset.v || null); });
   $("cmpShow").onclick = () => setMode("compare");
 }
 
@@ -564,7 +564,8 @@ function log(text, cls = "") {
 // Resized in the browser (long side 1600 px, JPEG on white) so a 12 MP phone photo uploads
 // fast and always lands under Espresso's 5 MB limit; the server checks it again. A picture
 // the browser cannot decode (an iPhone's HEIC, outside Safari) is converted by the server.
-const PHOTO_HINT = $("photoHint").innerHTML;
+const PHOTO_HINT = $("photoHint").textContent;
+const PHOTO_NOTE = $("photoNote").textContent;
 const HEIC_NAME = /\.(heic|heif)$/i;
 const MAX_PHOTOS = 3;
 // each { src: JPEG data URL, name, view: "" (the planner decides) | "front" | "side" | "top" }
@@ -632,9 +633,8 @@ function renderPhotos() {
     `<button type="button" class="ghost" data-i="${i}">Remove</button></div>`).join("");
   $("photoList").querySelectorAll("select").forEach((e) => { e.onchange = () => { state.images[+e.dataset.i].view = e.value; }; });
   $("photoList").querySelectorAll("button").forEach((e) => { e.onclick = () => { state.images.splice(+e.dataset.i, 1); renderPhotos(); }; });
-  $("photoHint").innerHTML = state.images.length
-    ? `<b>+ Another photo</b>: ${state.images.length} of ${MAX_PHOTOS}. The solid copies this object; words are optional now.`
-    : PHOTO_HINT;
+  $("photoHint").textContent = state.images.length ? `+ Photo (${state.images.length}/${MAX_PHOTOS})` : PHOTO_HINT;
+  $("photoNote").textContent = state.images.length ? "The solid copies this object; words are optional now." : PHOTO_NOTE;
   $("photo").value = "";
 }
 
@@ -910,8 +910,6 @@ function esc(s) { return String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<
 
 $("go").onclick = () => generate();
 $("desc").addEventListener("keydown", (e) => { if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) generate(); });
-$("ideas").innerHTML = IDEAS.map((i) => `<button type="button" class="chip">${i}</button>`).join("");
-$("ideas").querySelectorAll(".chip").forEach((c) => { c.onclick = () => { $("desc").value = c.textContent; $("desc").focus(); }; });
 
 // ---------- voice: Gradium speech to text, through /api/speech ----------
 // Recorded with MediaRecorder, then decoded and resampled here to 24 kHz mono WAV: Gradium
@@ -993,7 +991,7 @@ async function toggleTalk(btn, mode) {
     return;
   }
   Object.assign(recording, { mode, base: state.id, baseH: state.res?.spec?.bbox_mm?.H });
-  setTalk(btn, "Stop and use it", "rec");
+  setTalk(btn, "Stop and use", "rec");
   (mode === "change" ? $("talkDescribe") : $("talkChange")).disabled = true;
 }
 
@@ -1001,7 +999,7 @@ async function finishRecording() {
   const r = recording;
   if (!r) return;
   recording = null;
-  setTalk(r.btn, "Reading what you said", "busy");
+  setTalk(r.btn, "Reading…", "busy");
   r.btn.disabled = true;
   try {
     const wav = await toWav(await r.stop());
@@ -1435,3 +1433,17 @@ refreshRuns().then((runs) => {
   const first = runs.find((r) => r.status === "ok" || r.status === "best_effort");
   if (first) loadRun(first.id);
 });
+
+// drawings open full size on click (not while picking views in the editor)
+$("pics").addEventListener("click", (e) => {
+  const f = e.target.closest("figure");
+  if (!f || f.classList.contains("pick")) return;
+  const img = f.querySelector("img");
+  if (!img) return;
+  const z = $("zoom");
+  z.querySelector("img").src = img.src;
+  z.querySelector("figcaption").textContent = f.querySelector("figcaption")?.textContent || "";
+  z.hidden = false;
+});
+$("zoom").onclick = () => { $("zoom").hidden = true; };
+addEventListener("keydown", (e) => { if (e.key === "Escape") $("zoom").hidden = true; });
