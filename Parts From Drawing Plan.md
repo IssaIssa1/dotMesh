@@ -104,7 +104,30 @@ calls on the tote, about 9 s each:
 - A hole may come back as its own face (what is seen through it) or as a gap in the face
   around it; both count as kept.
 
-Next: step 8 (pipeline), step 9 (real runs, two tests).
+Step 8 (`dotmesh/parts_route.py`, `pipeline.py` `route=`, `--route auto|parts|views`,
+viewer card for F13's drawing of the model). Full runs on the tote photo, default route:
+
+| run | result | time | Espresso calls |
+|---|---|---|---|
+| views route (before) | failed: Gemini rejected all six view drawings | 8 min | 6 |
+| parts route, final | ok: tray, divider with handle hole, 5 fins; 325 x 183 x 181 mm, watertight | 115 s | 2 |
+
+What the real runs changed:
+- F13 renames the same parts on every call (front: "exterior wall", "body", "outer wall";
+  hole: "handle cutout", "handle", "handle recess"; fins: "partition", "divider", "inner
+  wall"). So nothing depends on names any more except the first sort:
+  - tray roles (outside, inner walls, floor) by where each label lies on the bare tray;
+  - holes: a face inside another face's hole;
+  - fins: a "wall" face that is narrow, small and away from the outline.
+- G14 uses the area-weighted label IoU: a fin a few pixels wide loses most of its IoU to a
+  one-pixel shift (three drawings: 0.86, 0.82, 0.80; plain mean 0.68-0.79).
+- Round trip: the second drawing is aligned to the first on face edges (scale per axis +
+  shift), not bounding boxes; F13 frames each drawing its own way.
+- Round trip without words: with the description, F13 drew a handle with a hole onto a
+  plain block. Without: "box", "lid", and the check fails it (10.4 px, hole lost) while
+  the fitted model passes (3.3 px). Threshold 7 px.
+
+Next: step 9 (more objects, two tests).
 
 ## Risks
 

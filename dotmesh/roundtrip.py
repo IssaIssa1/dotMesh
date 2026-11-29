@@ -1,8 +1,7 @@
 """The F13 round trip: does F13 draw the model the way it drew the user's photo?
 
 The fitted model is rendered from the camera of F13's first drawing, plainly shaded like
-a product shot, and sent back to F13 as the reference image with the same words and
-labels. F13's second drawing is read into faces like the first, aligned to it by the
+a product shot, and sent back to F13 as the reference image, with labels but no words. F13's second drawing is read into faces like the first, aligned to it by the
 object's bounding box (F13 frames each drawing itself), and compared.
 
 The comparison is geometric. F13 names and groups faces afresh on every call (the tote's
@@ -18,19 +17,20 @@ from dataclasses import dataclass, field
 import numpy as np
 from PIL import Image
 from scipy import ndimage
+from scipy.optimize import minimize
 
 from .espresso.client import EspressoClient
 from .espresso.reference_image import load as load_image
 from .geometry import render
 from .geometry.camera import Camera
-from .geometry.fit import kind
+from .geometry.fit import hole_faces
 from .geometry.parts import Built
 from .vision import faces as faces_mod
 
 LIGHT = np.array([0.35, -0.55, 0.75])
 # thresholds, first guesses until real runs tune them
 MIN_OBJECT_IOU = 0.80
-MAX_EDGE_PX = 8.0        # mean distance between the two drawings' face boundaries, 1024 px frame
+MAX_EDGE_PX = 7.0        # mean px between face boundaries after edge alignment (good 3.3-4.8, a filled block 10.4)
 EDGE_CAP_PX = 30.0
 HOLE_RING_PX = 12       # past the white gap F13 leaves between faces
 
@@ -76,6 +76,38 @@ def _alignment(src: np.ndarray, dst: np.ndarray) -> tuple[float, np.ndarray]:
     return s, sc - dc / s  # output pixel p reads input at p / s + offset
 
 
+def _edge_alignment(ids_src: np.ndarray, ids_dst: np.ndarray, s: float, offset: np.ndarray):
+    """Refine the box alignment so the second drawing's face edges lie on the first's: a
+    scale per axis and a shift (F13 frames and slightly squashes each drawing its own way,
+    which a single box scale leaves as a few pixels of offset everywhere). Returns the
+    (matrix, offset) for ndimage.affine_transform, dst pixel -> src pixel."""
+    pts = np.argwhere(render.edges(ids_src)).astype(float)
+    pts = pts[:: max(1, len(pts) // 3000)]
+    dist = render.edge_distance(render.edges(ids_dst))
+    h, w = dist.shape
+
+    def to_dst(x):  # src (row, col) -> dst: p = A q + t
+        ay, ax, ty, tx = x
+        return pts * np.array([ay, ax]) + np.array([ty, tx])
+
+    def cost(x):
+        if not 0.87 < x[0] / x[1] < 1.15:
+            return EDGE_CAP_PX * 2
+        p = np.rint(to_dst(x)).astype(int)
+        ok = (p[:, 0] >= 0) & (p[:, 0] < h) & (p[:, 1] >= 0) & (p[:, 1] < w)
+        d = np.full(len(p), EDGE_CAP_PX)
+        d[ok] = np.minimum(dist[p[ok, 0], p[ok, 1]], EDGE_CAP_PX)
+        return float(d.mean())
+
+    x0 = np.array([s, s, *(-offset * s)])
+    best = minimize(cost, x0, method="Nelder-Mead",
+                    options={"xatol": 1e-3, "fatol": 1e-3, "maxiter": 600,
+                             "initial_simplex": [x0, x0 * [1.03, 1, 1, 1], x0 * [1, 1.03, 1, 1],
+                                                 x0 + [0, 0, 8, 0], x0 + [0, 0, 0, 8]]})
+    ay, ax, ty, tx = best.x
+    return np.diag([1 / ay, 1 / ax]), np.array([-ty / ay, -tx / ax])
+
+
 def _ids(d: faces_mod.Drawing) -> np.ndarray:
     out = np.full(d.size[::-1], -1, np.int32)
     for f in d.faces:
@@ -102,9 +134,10 @@ class RoundTrip:
 def compare(first: faces_mod.Drawing, second: faces_mod.Drawing) -> RoundTrip:
     a_obj, b_obj = first.object_mask(), second.object_mask()
     s, offset = _alignment(b_obj, a_obj)
+    matrix, offset = _edge_alignment(_ids(second), _ids(first), s, offset)
 
     def warp(m: np.ndarray) -> np.ndarray:  # second's frame -> first's
-        return ndimage.affine_transform(m, np.eye(2) / s, offset=offset, output_shape=a_obj.shape,
+        return ndimage.affine_transform(m, matrix, offset=offset, output_shape=a_obj.shape,
                                         order=0, cval=-1 if m.dtype.kind == "i" else 0)
 
     b_warp = warp(b_obj.astype(np.uint8)) > 0
@@ -116,9 +149,7 @@ def compare(first: faces_mod.Drawing, second: faces_mod.Drawing) -> RoundTrip:
                + render.chamfer(eb, render.edge_distance(ea), EDGE_CAP_PX)) / 2
 
     lost = []
-    for f in first.faces:
-        if kind(f.label) != "hole":
-            continue
+    for f, _ in hole_faces(first):
         ring = ndimage.binary_dilation(f.mask, iterations=HOLE_RING_PX) & ~f.mask & a_obj
         inside, around = ids_b[f.mask], ids_b[ring]
         if not inside.size or not around.size:
@@ -141,10 +172,13 @@ def compare(first: faces_mod.Drawing, second: faces_mod.Drawing) -> RoundTrip:
     return RoundTrip(passed, obj_iou, edge_px, lost, matches, second)
 
 
-async def run(esp: EspressoClient, phrase: str, first: faces_mod.Drawing, b: Built, cam: Camera,
+async def run(esp: EspressoClient, first: faces_mod.Drawing, b: Built, cam: Camera,
               run_dir=None) -> RoundTrip:
+    """The model shot goes to F13 without words. With the object's description ("...with a
+    tall central cutout carry handle") F13 drew a handle with a hole onto a plain block
+    that had neither, so the check would pass parts the model is missing."""
     png = shaded_png(b, cam, first.size)
-    d = await esp.draw(phrase, image=load_image(png), labels=True, run_dir=run_dir,
+    d = await esp.draw("", image=load_image(png), labels=True, run_dir=run_dir,
                        tag="round trip · F13's drawing of the model")
     rt = compare(first, faces_mod.read(d.svg))
     rt.svg, rt.png = d.svg, png

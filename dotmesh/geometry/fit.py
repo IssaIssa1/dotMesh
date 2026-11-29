@@ -19,10 +19,10 @@ from dataclasses import dataclass, field
 
 import numpy as np
 from scipy.optimize import minimize, minimize_scalar
-from shapely.geometry import Polygon, box
+from shapely.geometry import MultiPoint, Polygon, box
 from shapely.ops import unary_union
 
-from ..vision.faces import Drawing
+from ..vision.faces import Drawing, Face
 from . import camera as cam_mod
 from . import parts, render
 
@@ -61,43 +61,119 @@ class PlateSpec:
 class Recipe:
     tray: cam_mod.TrayFit
     plates: list[PlateSpec]
-    unknown: list[str]          # labels the table did not place
+    unknown: list[str]          # labels placed nowhere: left out of the label score
+    tray_names: dict[str, str] = field(default_factory=dict)  # tray role -> the F13 label used for it
+    aliases: dict[str, str] = field(default_factory=dict)     # F13 label -> the model label it is scored as
+
+
+def hole_faces(d: Drawing) -> list[tuple[Face, Face | None]]:
+    """(hole face, the face it is a hole in). A face is a hole when it lies inside another
+    face's hole (F13 drew what is seen through the opening, whatever it called it: "handle
+    cutout" once, "handle" the next time), or when its label says so (host unknown)."""
+    out = []
+    for f in d.faces:
+        pt = f.polygon.representative_point()
+        host = next((g for g in d.faces if g is not f and g.polygon.interiors
+                     and any(Polygon(r).contains(pt) for r in g.polygon.interiors)), None)
+        if host is not None or kind(f.label) == "hole":
+            out.append((f, host))
+    return out
+
+
+TRAY_ROLES = ("exterior", "inner", "floor")
+
+
+def _tray_names(d: Drawing, tf: cam_mod.TrayFit, labels: list[str]) -> tuple[dict[str, str], dict[str, str]]:
+    """Which of F13's wall and floor labels is the tray's outside, its inner walls and its
+    floor, by where they lie on the bare fitted tray (F13 called the tote's front "exterior
+    wall" once and "body" the next time). Labels sharing a role are scored together."""
+    bare = parts.build(parts.PartProgram(tray=parts.Tray(W=tf.box.W, H=tf.box.H, inset=tf.box.inset,
+                                                         exterior_label="exterior", inner_label="inner",
+                                                         floor_label="floor")))
+    lm = render.label_map(bare, tf.camera, d.size)
+    role_of, pixels = {}, {}
+    for lab in labels:
+        m = d.label_mask(lab)
+        votes = [int((m & (lm == bare.labels.index(r))).sum()) for r in TRAY_ROLES]
+        if max(votes) == 0:
+            continue
+        role_of[lab] = TRAY_ROLES[int(np.argmax(votes))]
+        pixels[lab] = int(m.sum())
+    names = {}
+    for role in TRAY_ROLES:
+        mine = [lab for lab, r in role_of.items() if r == role]
+        if mine:
+            names[role] = max(mine, key=pixels.get)
+    aliases = {lab: names[r] for lab, r in role_of.items() if lab != names[r]}
+    return names, aliases
+
+
+FIN_ASPECT = 0.5      # width / height below this: a plate seen edge-on
+FIN_SHARE = 0.03      # of the object's area, at most
+FIN_INSET_PX = 8.0    # this far inside the object's outline, at least
+
+
+def _fin_like(f: Face, outline: Polygon, object_px: int) -> bool:
+    """A face F13 named as a wall that is really a plate seen edge-on: narrow, small and
+    away from the object's outline (the tote's fins came back as "inner wall" on one call
+    and "partition" on another). The tray's own walls touch the outline or are large."""
+    if "wall" not in f.label.lower():  # floors between fins and rim slivers are narrow too
+        return False
+    x0, y0, x1, y1 = f.polygon.bounds
+    return ((x1 - x0) < FIN_ASPECT * (y1 - y0) and f.area < FIN_SHARE * object_px
+            and f.polygon.distance(outline.exterior) > FIN_INSET_PX)
 
 
 def propose(d: Drawing, tf: cam_mod.TrayFit, mirror: str | None = None) -> Recipe:
     cam, bx = tf.camera, tf.box
+    obj = d.object_mask()
+    ys, xs = np.nonzero(obj)
+    outline = MultiPoint(np.stack([xs, ys], 1)[:: max(1, len(xs) // 4000)]).convex_hull
+    object_px = int(obj.sum())
     plates: list[PlateSpec] = []
     across: dict[str, PlateSpec] = {}
-    holes, unknown = [], []
+    holes = hole_faces(d)
+    hole_ids = {id(f) for f, _ in holes}
+    host_of: dict[int, PlateSpec] = {}   # id(face) -> the plate built from it
+    unknown, tray_labels = [], []
     for f in d.faces:
+        if id(f) in hole_ids:
+            continue
         k = kind(f.label)
-        if k == "hole":
-            holes.append(f)
-        elif k == "unknown":
+        if k == "tray" and _fin_like(f, outline, object_px):
+            k = "plate"
+        if k in ("unknown", "hole") or f.label.startswith("component"):
             unknown.append(f.label)
+        elif k == "tray":
+            tray_labels.append(f.label)
         elif k == "plate":
             x0, y0, x1, y1 = f.polygon.bounds
             if (x1 - x0) >= 0.6 * (y1 - y0):            # seen face-on: stands across the tray
-                if f.label in across:
-                    across[f.label].faces.append(f.polygon)
-                else:
-                    across[f.label] = PlateSpec(f.label, "xz", [f.polygon], 0.0, (-bx.W / 3, bx.W / 3),
+                if f.label not in across:
+                    across[f.label] = PlateSpec(f.label, "xz", [], 0.0, (-bx.W / 3, bx.W / 3),
                                                 shoulder=0.6 * bx.H)
+                across[f.label].faces.append(f.polygon)
+                host_of[id(f)] = across[f.label]
             else:                                        # seen edge-on: stands front to back
                 c = np.array([[f.polygon.centroid.x, f.polygon.centroid.y]])
                 x = float(np.mean([cam_mod.lift(cam, c, (0, 1, 0), y)[0, 0] for y in (0.0, -bx.W / 4)]))
                 plates.append(PlateSpec(f.label, "yz", [f.polygon], x, (x - 0.1, x + 0.1),
                                         mirror_y=mirror == "y", mirror_x=mirror == "x"))
+                host_of[id(f)] = plates[-1]
     plates = list(across.values()) + plates
-    for h in holes:
-        hosts = [p for p in plates if p.plane == "xz"] or plates
-        if not hosts:
+    for h, host_face in holes:
+        host = host_of.get(id(host_face)) if host_face is not None else None
+        if host is None:  # named a hole, host unknown: the plate standing across it
+            c = h.polygon.centroid
+            hosts = [p for p in plates if p.plane == "xz"]
+            host = next((p for p in hosts if any(fp.buffer(5).contains(c) for fp in p.faces)), None)
+        if host is None:
             unknown.append(h.label)
             continue
-        c = h.polygon.centroid
-        host = next((p for p in hosts if any(fp.buffer(5).contains(c) for fp in p.faces)), hosts[0])
         host.holes.append((h.label, h.polygon))
-    return Recipe(tf, plates, sorted(set(unknown)))
+    names, aliases = _tray_names(d, tf, sorted(set(tray_labels)))
+    return Recipe(tf, plates, sorted(set(unknown) - set(tray_labels) - {p.label for p in plates}
+                                     - {lab for p in plates for lab, _ in p.holes}), names, aliases)
 
 
 def _lift_poly(cam, poly: Polygon, plane: str, offset: float) -> Polygon:
@@ -128,13 +204,23 @@ def _swept_down(p: Polygon) -> Polygon:
     return out
 
 
+def _largest_polygon(g) -> Polygon:
+    """The biggest polygon in whatever a shapely operation returned (a clip can leave a
+    line, a point, or several pieces)."""
+    if g.geom_type == "Polygon":
+        return g
+    polys = [x for x in getattr(g, "geoms", []) if x.geom_type == "Polygon"]
+    return max(polys, key=lambda x: x.area) if polys else Polygon()
+
+
 def _outline(poly) -> list[tuple[float, float]]:
     return [tuple(map(float, q)) for q in np.asarray(poly.simplify(0.002).exterior.coords)[:-1]]
 
 
 def realize(r: Recipe, offsets: list[float], shoulders: list[float]) -> parts.PartProgram:
     cam, bx = r.tray.camera, r.tray.box
-    tray = parts.Tray(W=bx.W, H=bx.H, inset=bx.inset)
+    tray = parts.Tray(W=bx.W, H=bx.H, inset=bx.inset,
+                      **{f"{role}_label": name for role, name in r.tray_names.items()})
     # a front-to-back plate stops at a divider standing across the tray, on its own side
     dividers = [off for p, off in zip(r.plates, offsets) if p.plane == "xz"]
     placed: list[tuple[float, float]] = []  # (x, side) of every yz plate, mirrored copies included
@@ -155,10 +241,9 @@ def realize(r: Recipe, offsets: list[float], shoulders: list[float]) -> parts.Pa
                 placed += [(-off, side)] + ([(-off, -side)] if p.mirror_y else [])
         if p.plane == "xz" and sh > 0.01:
             shape = shape.union(box(-bx.L / 2, 0, bx.L / 2, sh))
-        if shape.is_empty:
+        shape = _largest_polygon(shape)
+        if shape.is_empty or shape.area < 1e-5:
             continue
-        if shape.geom_type != "Polygon":
-            shape = max(shape.geoms, key=lambda g: g.area)
         hs = []
         for lab, hp in p.holes:
             hl = _lift_poly(cam, hp, p.plane, off - tray.wall / 2)
@@ -177,13 +262,22 @@ class Target:
     edges: np.ndarray
 
 
-def target(d: Drawing, scale: float = FIT_SCALE) -> Target:
+def target(d: Drawing, r: Recipe | None = None, scale: float = FIT_SCALE) -> Target:
+    """F13's drawing as the fit compares against it: per model label the union of F13's
+    faces scored as it (aliases merged, labels placed nowhere left out), and F13's edges."""
     step = round(1 / scale)
     ids = np.full(d.size[::-1], -1, np.int32)
     for f in d.faces:
         ids[f.mask] = f.id
     ids = ids[::step, ::step]
-    labs = {lab: d.label_mask(lab)[::step, ::step] for lab in d.labels()}
+    labs: dict[str, np.ndarray] = {}
+    skip = set(r.unknown) if r else set()
+    for lab in d.labels():
+        if lab in skip:
+            continue
+        name = r.aliases.get(lab, lab) if r else lab
+        m = d.label_mask(lab)[::step, ::step]
+        labs[name] = labs[name] | m if name in labs else m
     e = render.edges(ids)
     return Target((ids.shape[1], ids.shape[0]), labs, render.edge_distance(e), e)
 
@@ -194,10 +288,18 @@ class Score:
     ious: dict[str, float]
     edge_model: float          # mean capped px from the model's edges to F13's
     edge_drawing: float        # and from F13's edges to the model's
+    areas: dict[str, int] = field(default_factory=dict)  # F13's pixels per label
 
     @property
     def mean_iou(self) -> float:
         return float(np.mean(list(self.ious.values()))) if self.ious else 0.0
+
+    @property
+    def weighted_iou(self) -> float:
+        """IoU weighted by each label's area: a fin a few pixels wide loses most of its IoU
+        to a one-pixel shift, so the plain mean understates a good fit."""
+        total = sum(self.areas.get(k, 0) for k in self.ious)
+        return float(sum(self.areas.get(k, 0) * v for k, v in self.ious.items()) / total) if total else 0.0
 
 
 def score(prog: parts.PartProgram, cam, t: Target, scale: float = FIT_SCALE) -> Score:
@@ -211,7 +313,7 @@ def score(prog: parts.PartProgram, cam, t: Target, scale: float = FIT_SCALE) -> 
     em = render.chamfer(me, t.edge_dist, EDGE_CAP_PX)
     ed = render.chamfer(t.edges, render.edge_distance(me), EDGE_CAP_PX)
     cost = (1 - float(np.mean(list(ious.values())))) + EDGE_WEIGHT * (em + ed) / (2 * EDGE_CAP_PX)
-    return Score(cost, ious, em, ed)
+    return Score(cost, ious, em, ed, {k: int(v.sum()) for k, v in t.labels.items()})
 
 
 @dataclass
@@ -225,7 +327,7 @@ class Fitted:
 
 def fit(d: Drawing, r: Recipe, passes: int = 2) -> Fitted:
     cam = r.tray.camera
-    t = target(d)
+    t = target(d, r)
     offsets = [p.offset for p in r.plates]
     shoulders = [p.shoulder for p in r.plates]
     n = [0]

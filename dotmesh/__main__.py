@@ -1,6 +1,7 @@
 """CLI: python -m dotmesh "a red ceramic vase" [--height 250] [--layer 2.5] [--spec spec.json]
          python -m dotmesh --image my_vase.jpg ["my vase"] [--gemini photo,front,side,top]
          python -m dotmesh "my mouse" --image side=mouse_side.jpg --image front=mouse_front.jpg
+         python -m dotmesh --image tote.jpg --route parts     (parts only, no fallback to the views)
          python -m dotmesh --reslice runs/<id> --gemini photo,top     (one more Gemini variant)"""
 from __future__ import annotations
 
@@ -30,6 +31,10 @@ def main() -> int:
     ap.add_argument("--gemini", metavar="INPUTS",
                     help="also build it the Gemini way from these pictures, comma-separated: "
                          f"{','.join(gemini_route.INPUTS)}; 'none' for words only")
+    ap.add_argument("--route", choices=("auto", "parts", "views"), default="auto",
+                    help="with --image: 'auto' builds mirror and free objects from parts fitted to "
+                         "Espresso's labelled drawing of the photo and falls back to the views; 'parts' "
+                         "never falls back; 'views' always draws the views")
     ap.add_argument("--reslice", type=Path, metavar="RUN_DIR",
                     help="add a Gemini variant to a finished run instead of starting a new one (needs --gemini)")
     a = ap.parse_args()
@@ -62,6 +67,7 @@ def main() -> int:
         res = asyncio.run(run(a.description.strip(), spec=spec, height_mm=a.height, layer_mm=a.layer,
                               images=images, image_views=views,
                               reference=bool(gemini and "labelled" in gemini), gemini_inputs=gemini,
+                              route=a.route,
                               emit=lambda stage, msg: print(f"[{stage}] {msg}", flush=True)))
     except NeedsInput as q:
         print(f"Question: {q.question}")
