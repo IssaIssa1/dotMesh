@@ -68,6 +68,25 @@ the keyword table does not know.
    back). Compare hull, Gemini sections and parts. Two tests: camera from a synthetic box;
    build -> render -> fit recovers a known tray.
 
+## Status
+
+Steps 1-6 run offline on the tote's saved drawing (`dotmesh/geometry/fit.py`: `propose`,
+`realize`, `fit`). Automatic program, then fit: mean label IoU 0.75 -> 0.82 in about 27 s
+(about 530 renders at half resolution); handle 0.86, cutout 0.92, exterior wall 0.97,
+inner wall 0.79, floor 0.75, partition 0.64; model edges 1.5 px from F13's.
+
+Learned on the way:
+- F13's faces are not always single planar faces (one "inner wall" face also covered a
+  low divider plate), so the fit compares label unions plus edges, not faces one to one.
+- The divider's shoulders were already inside F13's "handle" face; the separate shoulder
+  parameter fits to about 0.
+- Front-to-back plates stop at a divider, on the side their face is on. With a mirror
+  axis, a face whose mirrored twin already stands within 0.03 L is skipped.
+- Only faces F13 labels as plates become plates: thin fins that F13 folded into an
+  "inner wall" face are missed.
+
+Next: step 7 (F13 round trip), step 8 (pipeline), step 9 (real runs, two tests).
+
 ## Risks
 
 - F13 drawings are not exact projections; the 2D alignment in the fit absorbs some error.

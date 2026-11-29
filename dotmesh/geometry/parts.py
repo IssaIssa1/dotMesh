@@ -59,6 +59,7 @@ class Built:
     triangles: np.ndarray       # (T, 3, 3) world coordinates
     tri_label: np.ndarray       # (T,) index into labels
     labels: list[str]
+    tri_piece: np.ndarray       # (T,) 0 tray outside, 1 tray inside, 2+ the plates in build order
     extra: list[tuple[np.ndarray, str]]  # see-through surfaces (a hole's opening), for rendering only
 
 
@@ -130,6 +131,7 @@ def build(prog: PartProgram) -> Built:
 
     labels = [tr.exterior_label, tr.inner_label, tr.floor_label, "rim", "bottom"]
     owner: dict[int, str] = {}  # original id -> plate label
+    piece_of: dict[int, int] = {outer.original_id(): 0, cavity.original_id(): 1}
     pieces, extra = [tray], []
     for p in prog.plates:
         base = _plate(p)
@@ -141,6 +143,7 @@ def build(prog: PartProgram) -> Built:
         for v, sx, sy in variants:
             v = (v ^ room).as_original()
             owner[v.original_id()] = p.label
+            piece_of[v.original_id()] = len(piece_of)
             pieces.append(v)
             for h in p.holes:
                 if h.label:
@@ -159,6 +162,7 @@ def build(prog: PartProgram) -> Built:
     run_index = np.asarray(mesh.run_index)
     run_ids = np.asarray(mesh.run_original_id)
     tri_label = np.zeros(len(tv), np.int16)
+    tri_piece = np.zeros(len(tv), np.int16)
     n = np.cross(tris[:, 1] - tris[:, 0], tris[:, 2] - tris[:, 0])
     n /= np.maximum(np.linalg.norm(n, axis=1, keepdims=True), 1e-12)
     zc = tris[:, :, 2].mean(axis=1)
@@ -175,4 +179,5 @@ def build(prog: PartProgram) -> Built:
         else:
             lab = labels.index(owner.get(int(oid), tr.inner_label))
         tri_label[sl] = lab
-    return Built(solid, tris, tri_label, labels, extra)
+        tri_piece[sl] = piece_of.get(int(oid), 0)
+    return Built(solid, tris, tri_label, labels, tri_piece, extra)
