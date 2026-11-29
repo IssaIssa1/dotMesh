@@ -132,6 +132,26 @@
   .dl a { text-align: center; font-size: 13px; font-weight: 500; color: var(--ink); text-decoration: none; background: var(--field);
     border: 1px solid var(--rule); border-radius: var(--r-sm); padding: 8px; }
   .dl a:hover { border-color: var(--mat); color: var(--mat); }
+  /* Bambu Studio slicer handoff */
+  .bambu { background: var(--field); border: 1px solid var(--rule); border-radius: var(--r-md); padding: 10px 12px; font-size: 12.5px; }
+  .bambu-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; margin-bottom: 8px; }
+  .bambu-dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; margin-right: 5px; background: var(--warn); }
+  .bambu-dot.live { background: #009e3c; }
+  .bambu select { width: 100%; background: #fff; color: var(--ink); border: 1px solid var(--rule); border-radius: var(--r-sm);
+    padding: 6px 8px; font: inherit; font-size: 12.5px; }
+  .bambu-meta { margin-top: 8px; color: var(--graphite); font-size: 12px; display: grid; gap: 4px; font-variant-numeric: tabular-nums; }
+  .bambu-meta b { color: var(--ink); font-weight: 600; }
+  .bambu-fit { display: flex; align-items: center; gap: 6px; margin-top: 4px; color: var(--ink); font-size: 12px; cursor: pointer; }
+  .bambu-fit input { width: auto; accent-color: #009e3c; margin: 0; }
+  .bambu-btns { display: flex; gap: 6px; margin-top: 9px; }
+  .bambu-go { flex: 1; background: #009e3c; color: #fff; font-size: 13px; padding: 8px 10px; }
+  .bambu-go:hover { background: #008231; }
+  .bambu-mock { padding: 8px 10px; font-size: 12px; flex: none; }
+  .bambu-msg { margin-top: 8px; padding: 7px 9px; border-radius: var(--r-sm); background: #fff; border: 1px solid var(--rule);
+    font-size: 11.5px; color: var(--ink); line-height: 1.4; }
+  .bambu-msg.ok { border-color: rgba(0,158,60,.45); }
+  .bambu-msg.err { border-color: rgba(198,47,58,.45); color: var(--bad); }
+  .bambu-msg a { color: var(--mat); font-weight: 600; }
   .badge { font-size: 11.5px; font-weight: 600; padding: 1px 8px; border-radius: 99px; margin-left: 8px; vertical-align: 1px;
     background: var(--field); }
   .badge.ok { color: var(--ok); }
@@ -408,6 +428,8 @@
     <button class="ghost" id="editBtn" hidden>Edit views and parts</button>
     <h2>Layer</h2>
     <div id="layer"><div id="layersvg"></div><div id="layerinfo">Hover the stack or drag Build.</div></div>
+    <h2>3D Print · Bambu Studio</h2>
+    <div class="bambu" id="bambu"><div class="gemhint">Pick an object to send to Bambu Studio.</div></div>
     <h2>Download</h2>
     <div class="dl" id="dl"></div>
     <div id="meta"></div>

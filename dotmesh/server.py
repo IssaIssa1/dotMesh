@@ -16,7 +16,7 @@ from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, model_validator
 
-from . import gemini_route
+from . import bambu, gemini_route
 from .config import ROOT, get_settings
 from .espresso import reference_image
 from .espresso import prompts as esp_prompts
@@ -481,6 +481,87 @@ def _variant_dir(d: Path, variant: str) -> Path:
     if v.parent != (d / "variants").resolve() or not (v / "variant.json").exists():
         raise HTTPException(404, "no such variant")
     return v
+
+
+@app.get("/api/bambu/status")
+async def bambu_status():
+    return bambu.slicer_info()
+
+
+def _model_context(run_id: str, variant: str | None) -> tuple[Path, Path, dict, dict, float, str, str]:
+    d = _run_dir(run_id)
+    res = _result(d)
+    spec = res.get("spec") or (json.loads((d / "spec.json").read_text()) if (d / "spec.json").exists() else {})
+    phrase = spec.get("object_phrase") or res.get("description") or run_id
+    if variant:
+        vd = _variant_dir(d, variant)
+        vmeta = json.loads((vd / "variant.json").read_text())
+        stl = vd / "mesh.stl"
+        bbox = vmeta.get("bbox_mm") or (vmeta.get("mesh") or {}).get("bbox_mm") or {"W": 0, "D": 0, "H": 0}
+        vol = float((vmeta.get("mesh") or {}).get("volume_mm3") or 0.0)
+        title = f"{phrase} (Gemini {variant})"
+        slug = f"{bambu.slugify(phrase)}-gemini-{bambu.slugify(variant)}"
+    else:
+        vd = d
+        stl = d / "mesh.stl"
+        bbox = spec.get("bbox_mm") or (res.get("mesh") or {}).get("bbox_mm") or {"W": 0, "D": 0, "H": 0}
+        vol = float((res.get("mesh") or {}).get("volume_mm3") or 0.0)
+        title = phrase
+        slug = bambu.slugify(phrase)
+    if not stl.exists():
+        raise HTTPException(404, "this run has no STL mesh yet")
+    return vd, stl, spec, bbox, vol, title, slug
+
+
+@app.get("/api/runs/{run_id}/model.3mf")
+async def model_3mf(run_id: str, variant: str | None = None, scale: float = 1.0):
+    if not (0.01 <= scale <= 20.0):
+        raise HTTPException(400, "scale must be between 0.01 and 20")
+    vd, stl, _, _, _, title, slug = _model_context(run_id, variant)
+    suffix = f"-{round(scale * 100)}pct" if abs(scale - 1.0) > 1e-4 else ""
+    out_3mf = vd / "bambu" / f"{slug}{suffix}.3mf"
+    await asyncio.to_thread(bambu.write_3mf, stl, out_3mf, title=title, scale=scale)
+    return FileResponse(
+        out_3mf,
+        media_type="application/vnd.ms-package.3dmanufacturing-3dmodel+xml",
+        filename=out_3mf.name,
+    )
+
+
+class BambuRequest(BaseModel):
+    variant: str | None = None
+    printer: str = "p1s"
+    fit_to_bed: bool = False
+    mock: bool = False
+
+
+@app.post("/api/runs/{run_id}/bambu")
+async def send_to_bambu(run_id: str, req: BambuRequest):
+    """Package the active mesh as a .3mf and open it in Bambu Studio (or simulate in mock mode)."""
+    vd, stl, spec, bbox, vol, title, slug = _model_context(run_id, req.variant)
+    summary = bambu.print_summary(
+        bbox_mm=bbox,
+        volume_mm3=vol,
+        spec=spec,
+        printer_id=req.printer,
+        fit_to_bed=req.fit_to_bed,
+    )
+    scale = summary["applied_scale"]
+    suffix = f"-{round(scale * 100)}pct" if abs(scale - 1.0) > 1e-4 else ""
+    out_3mf = vd / "bambu" / f"{slug}{suffix}.3mf"
+    pkg = await asyncio.to_thread(bambu.write_3mf, stl, out_3mf, title=title, scale=scale)
+    try:
+        launch = await asyncio.to_thread(bambu.open_in_bambu, out_3mf, mock=req.mock)
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(500, f"Could not launch Bambu Studio: {e}") from e
+    q = [f"scale={scale}"] + ([f"variant={req.variant}"] if req.variant else [])
+    return {
+        **launch,
+        "file": out_3mf.name,
+        "download_url": f"/api/runs/{run_id}/model.3mf?{'&'.join(q)}",
+        "summary": summary,
+        "mesh_3mf": pkg,
+    }
 
 
 @app.get("/api/runs/{run_id}/slices.zip")
