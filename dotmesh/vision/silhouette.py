@@ -136,12 +136,44 @@ def _decide_drops(root: ET.Element, through: bool) -> tuple[set[int], list[str]]
     return drop | out, kept_back
 
 
-def prepare_svg(svg: str, through: bool = False) -> tuple[str, list[str], list[str], tuple[float, float], list[str]]:
+def _parse(svg: str) -> ET.Element:
+    return ET.fromstring(svg, parser=ET.XMLParser(target=ET.TreeBuilder(insert_comments=True)))
+
+
+def list_parts(svg: str) -> list[dict]:
+    """The drawing's parts (Espresso's <g id="component-N"><!--name-->), in drawing order,
+    with whether the rules below drop them by default (for the view editor)."""
+    root = _parse(svg)
+    try:
+        black = _parse(prepare_svg(svg, name_rule=False)[0])
+        drop, _ = _decide_drops(black, False)
+    except Exception:  # noqa: BLE001 - listing never fails on a drawing the rules cannot judge
+        drop = set()
+    return [{"id": g.get("id"), "name": name, "dropped": i in drop}
+            for i, (g, name) in enumerate(_components(root))]
+
+
+def remove_parts(svg: str, ids: set[str]) -> tuple[str, list[str]]:
+    """The drawing without the parts the user removed (colours kept, for showing it), and
+    the removed parts' names."""
+    root = _parse(svg)
+    parent = {c: p for p in root.iter() for c in p}
+    names = []
+    for g in list(root.iter(f"{{{SVG_NS}}}g")):
+        if (g.get("id") or "") in ids and g in parent:
+            names.append(_part_name(g) or g.get("id"))
+            parent[g].remove(g)
+    return ET.tostring(root, encoding="unicode"), names
+
+
+def prepare_svg(svg: str, through: bool = False, name_rule: bool = True
+                ) -> tuple[str, list[str], list[str], tuple[float, float], list[str]]:
     """Return a black-on-transparent SVG of only the solid parts, the part names kept and
     dropped, the viewBox size, and the see-through parts kept because the object surrounds
-    them. `through`: such a part is a real hole (the top view of a flat-sided object)."""
-    parser = ET.XMLParser(target=ET.TreeBuilder(insert_comments=True))
-    root = ET.fromstring(svg, parser=parser)
+    them. `through`: such a part is a real hole (the top view of a flat-sided object).
+    name_rule=False keeps every part: the user chose which to remove (remove_parts) in the
+    view editor, which overrides the rules."""
+    root = _parse(svg)
     vb = [float(x) for x in re.split(r"[ ,]+", (root.get("viewBox") or "").strip()) if x] or \
         [0, 0, _num(root.get("width"), 1024), _num(root.get("height"), 1024)]
     vw, vh = vb[2], vb[3]
@@ -191,7 +223,7 @@ def prepare_svg(svg: str, through: bool = False) -> tuple[str, list[str], list[s
             el.set("fill", "#000")  # SVG default fill is black anyway; make it explicit
 
     # 3. whole parts by name (decided on the black drawing, so every part is solid)
-    drop, kept_back = _decide_drops(root, through)
+    drop, kept_back = _decide_drops(root, through) if name_rule else (set(), [])
     for i, (g, name) in enumerate(_components(root)):
         if i in drop:
             dropped.append(name)
@@ -220,12 +252,13 @@ def render_png(svg: str, long_side: int = LONG_SIDE_PX, background: str | None =
     return bytes(resvg_py.svg_to_bytes(svg_string=svg, background=background, **kw))
 
 
-def extract(svg: str, view: str = "front", through: bool = False) -> Silhouette:
+def extract(svg: str, view: str = "front", through: bool = False, name_rule: bool = True) -> Silhouette:
     """`through`: a see-through part the object surrounds is a real hole (the top view of a
-    flat-sided object, where an opening goes all the way through)."""
+    flat-sided object, where an opening goes all the way through). `name_rule=False`: keep
+    every part (the user chose in the view editor)."""
     gates: dict = {}
     try:
-        clean, kept, dropped, _, kept_back = prepare_svg(svg, through)
+        clean, kept, dropped, _, kept_back = prepare_svg(svg, through, name_rule)
         png = render_png(clean, background="#ffffff")
         img = np.asarray(Image.open(io.BytesIO(png)).convert("L"))
         gates["G1_renders"] = {"pass": True}

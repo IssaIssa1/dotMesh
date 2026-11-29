@@ -12,6 +12,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
 
+import numpy as np
 from PIL import Image
 
 from . import gemini_route, parts_route
@@ -21,6 +22,7 @@ from .espresso.client import EspressoClient, EspressoError, ImageRejected, KeyEx
 from .espresso.reference_image import ReferenceImage
 from .geometry import export, hull, profile, radial, slicing, solids
 from .llm.gemini import get_llm
+from .llm.views import ViewGenerator
 from .spec import Question, ShapeSpec, default_layer_height
 from .vision import silhouette
 
@@ -117,9 +119,16 @@ class Run:
 
 def new_run_dir(settings: Settings, description: str) -> Path:
     slug = re.sub(r"[^a-z0-9]+", "-", description.lower()).strip("-")[:40] or "object"
-    d = settings.runs_dir / f"{time.strftime('%Y%m%d-%H%M%S')}-{slug}"
-    d.mkdir(parents=True, exist_ok=True)
-    return d
+    base = f"{time.strftime('%Y%m%d-%H%M%S')}-{slug}"
+    settings.runs_dir.mkdir(parents=True, exist_ok=True)
+    for n in range(1, 100):  # two runs started in the same second must not share a folder
+        d = settings.runs_dir / (base if n == 1 else f"{base}-{n}")
+        try:
+            d.mkdir()
+            return d
+        except FileExistsError:
+            continue
+    raise RuntimeError(f"could not make a new run folder for {base}")
 
 
 def _aspect_gate(spec: ShapeSpec, view: str, sil: silhouette.Silhouette) -> dict:
@@ -135,11 +144,17 @@ def _aspect_gate(spec: ShapeSpec, view: str, sil: silhouette.Silhouette) -> dict
 Source = tuple[str, "ReferenceImage | None", str, str]  # prompt, photo, label for messages, tag for the log
 
 
-def _sources(spec: ShapeSpec, view: str, photos: list[tuple[int, ReferenceImage]] = ()) -> list[Source]:
-    """What a view can be drawn from, in order: the user's photos of that side, then the wordings."""
+def _sources(spec: ShapeSpec, view: str, photos: list[tuple[int, ReferenceImage]] = (),
+             generated: ReferenceImage | None = None) -> list[Source]:
+    """What a view can be drawn from, in order: a picture Gemini generated of that side from
+    the user's photo (straight on, on white), the user's photos of that side, then the
+    wordings."""
     words = esp_prompts.wordings(spec, view)
-    out: list[Source] = [(esp_prompts.image_prompt(spec), img, "the photo" if len(photos) == 1 else f"photo {k + 1}",
-                          f"{view} · from your photo") for k, img in photos]
+    out: list[Source] = []
+    if generated is not None:
+        out.append((esp_prompts.image_prompt(spec), generated, "the generated view", f"{view} · from the generated view"))
+    out += [(esp_prompts.image_prompt(spec), img, "the photo" if len(photos) == 1 else f"photo {k + 1}",
+             f"{view} · from your photo") for k, img in photos]
     return out + [(w, None, f"wording {n + 1}", f"{view} · wording {n + 1}") for n, w in enumerate(words)]
 
 
@@ -347,16 +362,16 @@ def _missing_message(spec: ShapeSpec, missing: list[str], tried: dict[str, list[
             f"({'; '.join(parts)}). Add a straight-on photo of {photos}, and run again.")
 
 
-def _volume(spec: ShapeSpec, accepted: dict[str, Candidate], rd: Path) -> tuple:
+def _volume(spec: ShapeSpec, sils: dict[str, silhouette.Silhouette], rd: Path) -> tuple:
     """The solid from the accepted views: (solid, notes, volume info, best-effort reasons).
     Plain CPU work: the caller runs it in a thread."""
     notes: list[str] = []
     best_effort: list[str] = []
     volume: dict = {}
     if spec.symmetry == "axisymmetric":
-        c = accepted["front"]
-        prof = profile.radius_profile(c.sil.mask, spec.bbox_mm.H)
-        rim = any(RIM_PART.search(n or "") for n in c.sil.dropped)
+        c = sils["front"]
+        prof = profile.radius_profile(c.mask, spec.bbox_mm.H)
+        rim = any(RIM_PART.search(n or "") for n in c.dropped)
         prof, sq = profile.square_ends(prof, bottom_frac=0.08, top_frac=0.04 if rim else 0.0)
         W = round(prof.drawn_aspect * spec.bbox_mm.H, 2)
         spec.bbox_mm.W = spec.bbox_mm.D = W
@@ -365,16 +380,16 @@ def _volume(spec: ShapeSpec, accepted: dict[str, Candidate], rd: Path) -> tuple:
             notes.append(f"base arc flattened over {sq['base_squared_mm']} mm so the object stands flat")
         solid = solids.revolve(prof.z, prof.r, spec.interior)
     elif spec.symmetry == "prismatic":
-        c = accepted["top"]
-        h, w = c.sil.mask.shape
+        c = sils["top"]
+        h, w = c.mask.shape
         long_mm = max(spec.bbox_mm.W, spec.bbox_mm.D)
         W, D = (long_mm, long_mm * h / w) if w >= h else (long_mm * w / h, long_mm)
         spec.bbox_mm.W, spec.bbox_mm.D = round(W, 2), round(D, 2)
         notes.append(f"footprint {W:.1f} x {D:.1f} mm from the drawing's proportions")
-        contours = profile.mask_contours_mm(c.sil.mask, W, D)
+        contours = profile.mask_contours_mm(c.mask, W, D)
         solid = solids.extrude(contours, spec.bbox_mm.H, spec.interior)
     elif spec.symmetry == "radial":
-        rb = radial.build(accepted["front"].sil.mask, spec)
+        rb = radial.build(sils["front"].mask, spec)
         spec.bbox_mm.W, spec.bbox_mm.D = rb.W, rb.D
         Image.fromarray(rb.mask).save(rd / "masks" / "radial_front.png")
         volume = {"method": "radial legs from the front view", "mirror_axis": None,
@@ -387,8 +402,8 @@ def _volume(spec: ShapeSpec, accepted: dict[str, Candidate], rd: Path) -> tuple:
                                f"front view: the legs may not be {spec.radial_count} evenly spaced")
         solid = rb.solid
     else:  # mirror and free: visual hull of the views
-        rim_views = {v for v, c in accepted.items() if any(RIM_PART.search(n or "") for n in c.sil.dropped)}
-        hb = hull.build({v: c.sil.mask for v, c in accepted.items()}, spec, rim_views)
+        rim_views = {v for v, c in sils.items() if any(RIM_PART.search(n or "") for n in c.dropped)}
+        hb = hull.build({v: c.mask for v, c in sils.items()}, spec, rim_views)
         spec.bbox_mm.W, spec.bbox_mm.D = hb.W, hb.D
         for v, m in hb.masks.items():
             Image.fromarray(m).save(rd / "masks" / f"hull_{v}.png")
@@ -501,7 +516,7 @@ async def run(description: str, *, spec: ShapeSpec | None = None, height_mm: flo
             which = "your photo" if len(pv) == 1 else f"photo {k + 1}"
             r.status("plan", f"{which} shows the {v} view: that view is drawn from it first" if v else
                      f"{which} is not a straight-on view of a needed side: it shapes the plan, "
-                     f"the views are drawn from words")
+                     f"and the views are generated from it")
 
         if spec.symmetry not in SUPPORTED:
             raise NotImplementedError(
@@ -543,7 +558,22 @@ async def run(description: str, *, spec: ShapeSpec | None = None, height_mm: flo
                     result["parts_attempt"] = pr.volume
         views = [] if built_from_parts else spec.views
 
-        sources = {v: _sources(spec, v, [(k, images[k]) for k, p in enumerate(pv) if p == v]) for v in views}
+        # 3a. with a photo: Gemini draws the object straight on from each side the views need
+        generated: dict[str, ReferenceImage] = {}
+        if images and views:
+            r.status("generate", f"generating the {', '.join(views)} views from your photo")
+            gen = ViewGenerator(settings)
+            got = await asyncio.gather(*(gen.generate(images[0], spec, v, out_dir=rd / "generated")
+                                         for v in views), return_exceptions=True)
+            for v, g in zip(views, got):
+                if isinstance(g, Exception):
+                    r.status("generate", f"{v} view: generation failed ({str(g)[:160]})")
+                else:
+                    generated[v] = g
+            result["generated_views"] = {v: f"generated/{v}.jpg" for v in generated}
+
+        sources = {v: _sources(spec, v, [(k, images[k]) for k, p in enumerate(pv) if p == v], generated.get(v))
+                   for v in views}
         outcomes = await asyncio.gather(*(_draw_view(r, esp, llm, spec, v, sources[v]) for v in views))
         # started only now so it never takes a request slot from a view; never blocks the solid
         ref_task = asyncio.create_task(reference_picture()) if reference else None
@@ -621,7 +651,8 @@ async def run(description: str, *, spec: ShapeSpec | None = None, height_mm: flo
                                           built_from_parts.volume, [])
             spec.bbox_mm.W, spec.bbox_mm.D, spec.bbox_mm.H = built_from_parts.bbox_mm
         else:
-            solid, notes, volume, more = await asyncio.to_thread(_volume, spec, accepted, rd)
+            solid, notes, volume, more = await asyncio.to_thread(
+                _volume, spec, {v: c.sil for v, c in accepted.items()}, rd)
         notes = parts_notes + notes
         best_effort += more
         for v, c in accepted.items():
@@ -702,6 +733,172 @@ async def run(description: str, *, spec: ShapeSpec | None = None, height_mm: flo
         raise
 
 
+def _mesh_and_slices(r: Run, spec: ShapeSpec, solid: solids.Solid, best_effort: list[str]) -> tuple[dict, dict]:
+    """Steps 7-8: mesh files and one SVG per layer, both from the same solid."""
+    r.status("mesh", "meshing")
+    mesh = export.export(solid.manifold, r.dir)
+    ok = mesh["watertight"] and mesh["bodies"] == 1
+    mesh["gates"] = {"G8_mesh": {"pass": ok, "watertight": mesh["watertight"], "bodies": mesh["bodies"]}}
+    if not ok:
+        best_effort.append(f"mesh is not one watertight body (watertight {mesh['watertight']}, "
+                           f"{mesh['bodies']} bodies): check it before printing")
+    r.status("slice", f"cutting layers of {spec.layer_height_mm} mm")
+    manifest = slicing.slice_solid(solid.manifold, spec.layer_height_mm, r.dir / "slices", spec.digest())
+    return mesh, manifest
+
+
+# ---------------------------------------------------------------------------- rebuild
+
+# A face of the view cube -> the view it gives, and how its drawing is mirrored onto that
+# view: seen from the back, the front is mirrored left-right; seen from below, the top is
+# mirrored top-bottom.
+FACES = {"front": ("front", None), "back": ("front", "lr"), "right": ("side", None),
+         "left": ("side", "lr"), "top": ("top", None), "bottom": ("top", "ud")}
+FACE_OF_VIEW = {"front": "front", "side": "right", "top": "top"}
+OPPOSITE = {"front": "back", "right": "left", "top": "bottom"}
+
+
+@dataclass
+class FaceEdit:
+    """One drawing put on one face of the view cube, with the parts the user removed."""
+    face: str
+    svg: str
+    drop: list[str] = field(default_factory=list)
+    source: str = ""  # where the drawing came from, for the record
+
+
+def _flip(sil: silhouette.Silhouette, how: str | None) -> silhouette.Silhouette:
+    if not how:
+        return sil
+    f = (lambda a: a[:, ::-1]) if how == "lr" else (lambda a: a[::-1])
+    return silhouette.Silhouette(np.ascontiguousarray(f(sil.mask)), np.ascontiguousarray(f(sil.full_mask)),
+                                 sil.bbox_px, sil.aspect, sil.parts, sil.dropped, sil.gates)
+
+
+def faces_by_view(spec: ShapeSpec, faces: list[FaceEdit]) -> dict[str, list[FaceEdit]]:
+    """The cube's faces grouped by the view they give. A face and its opposite (front and
+    back) both give one view, and the same drawing may sit on any number of faces.
+    ValueError, in words for the user, when a view the object needs has no face."""
+    by_view: dict[str, list[FaceEdit]] = {}
+    seen: set[str] = set()
+    for fe in faces:
+        if fe.face not in FACES:
+            raise ValueError(f"unknown face {fe.face!r}")
+        if fe.face in seen:
+            raise ValueError(f"the {fe.face} face is listed twice")
+        seen.add(fe.face)
+        by_view.setdefault(FACES[fe.face][0], []).append(fe)
+    need = {"axisymmetric": [("front", "side")], "prismatic": [("top",)],
+            "mirror": [("front",), ("top",)] + ([] if spec.appendage else [("side",)]),
+            "free": [("front",), ("side",), ("top",)]}[spec.symmetry]
+    for alts in need:
+        if not any(v in by_view for v in alts):
+            pairs = [f"{FACE_OF_VIEW[v]} (or {OPPOSITE[FACE_OF_VIEW[v]]})" for v in alts]
+            raise ValueError(f"a {spec.symmetry} object needs a drawing on the {' or '.join(pairs)} face")
+    return by_view
+
+
+def _combine(view: str, sils: list[silhouette.Silhouette]) -> silhouette.Silhouette:
+    """Two faces along one line of sight (front and back, already mirrored onto the front):
+    the solid can only fill what both outlines show, so the view is their intersection, each
+    stretched to the first one's frame."""
+    if len(sils) == 1:
+        return sils[0]
+    h, w = sils[0].mask.shape
+    m = sils[0].mask.copy()
+    for s in sils[1:]:
+        m &= np.asarray(Image.fromarray(s.mask.astype(np.uint8) * 255).resize((w, h), Image.NEAREST)) > 127
+    if not m.any():
+        raise ValueError(f"the drawings for the {view} view do not overlap at all")
+    ys, xs = np.nonzero(m)
+    m = np.ascontiguousarray(m[ys.min():ys.max() + 1, xs.min():xs.max() + 1])
+    dropped = sorted({n for s in sils for n in s.dropped})
+    return silhouette.Silhouette(m, m, (0, 0, m.shape[1], m.shape[0]), m.shape[1] / m.shape[0],
+                                 sils[0].parts, dropped, sils[0].gates)
+
+
+def rebuild(parent_id: str, faces: list[FaceEdit], *, run_dir: Path | None = None,
+            emit: Callable[[str, str], None] | None = None) -> dict:
+    """Build again from drawings the user arranged on the view cube and edited: no Espresso,
+    no planner. The parent's spec is kept; the user's choice of parts replaces the name rule
+    (a white oval on a mug's top is the empty opening, not a lid, and the user can say so).
+    Gates are recorded but do not reject anything: the user has looked at the drawings."""
+    settings = get_settings()
+    parent = settings.runs_dir / parent_id
+    spec = ShapeSpec(**json.loads((parent / "spec.json").read_text()))
+    pres = json.loads((parent / "result.json").read_text()) if (parent / "result.json").exists() else {}
+    description = pres.get("description") or spec.object_phrase
+    rd = run_dir or new_run_dir(settings, f"{description} edited")
+    for sub in ("views", "masks"):
+        (rd / sub).mkdir(parents=True, exist_ok=True)
+    r = Run(rd, description, emit)
+    t0 = time.time()
+    result: dict = {"id": rd.name, "description": description, "status": "running",
+                    "edited_from": parent_id, "edited_from_root": pres.get("edited_from_root") or parent_id}
+    for key in ("reference_image", "generated_views"):
+        if pres.get(key):  # pictures stay in the parent run; point at them
+            result[key] = pres[key]
+            result.setdefault("assets_from", pres.get("assets_from") or parent_id)
+    (rd / "spec.json").write_text(spec.model_dump_json(indent=1))  # the plan, so this run can be edited again
+    try:
+        by_view = faces_by_view(spec, faces)
+        r.status("plan", f"rebuilding from your edits: {', '.join(f'{fe.face} face' for fe in faces)}")
+        sils: dict[str, silhouette.Silhouette] = {}
+        result["views"], result["faces"] = {}, {}
+        for view, group in by_view.items():
+            per_face = []
+            for fe in group:
+                svg, removed = silhouette.remove_parts(fe.svg, set(fe.drop))
+                stem = f"{fe.face}_edited"
+                (rd / "views" / f"{stem}.svg").write_text(svg)
+                (rd / "views" / f"{stem}_source.svg").write_text(fe.svg)
+                (rd / "views" / f"{stem}.png").write_bytes(silhouette.render_png(svg, long_side=768))
+                sil = silhouette.extract(svg, view, name_rule=False)
+                if sil.mask.size <= 4 or not sil.mask.any():
+                    raise ValueError(f"the {fe.face} face's drawing has nothing left to build from")
+                sil.dropped = removed  # the user's removals: a removed rim oval squares the rim
+                per_face.append(_flip(sil, FACES[fe.face][1]))
+                result["faces"][fe.face] = {"view": view, "source": fe.source, "drop": fe.drop,
+                                            "source_svg": f"views/{stem}_source.svg", "removed": removed}
+                r.status("draw", f"{view} view from the {fe.face} face"
+                         + (f", without {', '.join(removed)}" if removed else ""))
+            sil = _combine(view, per_face)
+            Image.fromarray(sil.mask).save(rd / "masks" / f"{view}_edited.png")
+            gates = dict(sil.gates)
+            gates["G6_aspect"] = _aspect_gate(spec, view, sil)
+            sils[view] = sil
+            first = group[0].face
+            names = " and ".join(fe.face for fe in group)
+            result["views"][view] = {"svg": f"views/{first}_edited.svg", "png": f"views/{first}_edited.png",
+                                     "prompt": f"your edit on the {names} face{'s' if len(group) > 1 else ''}",
+                                     "gates": gates, "from_image": False, "face": names}
+            if len(group) > 1:
+                r.status("draw", f"{view} view: the {names} faces combined (what both show)")
+
+        best_effort: list[str] = []
+        r.status("volume", "building the solid")
+        solid, notes, volume, more = _volume(spec, sils, rd)
+        best_effort += more
+        mesh, manifest = _mesh_and_slices(r, spec, solid, best_effort)
+        status = "best_effort" if best_effort else "ok"
+        result.update({
+            "status": status, "spec": spec.model_dump(), "mesh": mesh, "volume": volume or None,
+            "slices": {"dir": "slices", "manifest": "slices/manifest.json",
+                       "layer_count": manifest["layer_count"], "gates": manifest["gates"]},
+            "notes": [f"rebuilt from your edits of {parent_id}"] + notes, "best_effort": best_effort,
+            "seconds": round(time.time() - t0, 1),
+        })
+        (rd / "result.json").write_text(json.dumps(result, indent=1))
+        _write_report(rd, result)
+        r.status("done", f"{manifest['layer_count']} layers, {status}", done=True, result="result.json")
+        return result
+    except Exception as e:  # noqa: BLE001 - record any failure in the run, then re-raise
+        result.update({"status": "failed", "error": f"{type(e).__name__}: {e}"})
+        (rd / "result.json").write_text(json.dumps(result, indent=1, default=str))
+        r.status("error", str(e)[:300], done=True, error=type(e).__name__)
+        raise
+
+
 def _write_report(rd: Path, res: dict) -> None:
     s = res["spec"]
     b, p = s["bbox_mm"], res.get("planned_bbox_mm") or s["bbox_mm"]
@@ -722,6 +919,9 @@ def _write_report(rd: Path, res: dict) -> None:
         traced = v and res["views"].get(v, {}).get("from_image")
         lines.append(f"- Reference photo: [{name}]({name}), "
                      + (f"traced for the {v} view" if traced else "used for the plan only"))
+    gen = res.get("generated_views") or {}
+    if gen:
+        lines.append("- Generated views (Gemini, from the photo): " + ", ".join(f"[{v}]({p})" for v, p in gen.items()))
     lines += ["", "## Accepted views", ""]
     for v, info in res["views"].items():
         src = " (drawn from the reference photo)" if info.get("from_image") else ""
