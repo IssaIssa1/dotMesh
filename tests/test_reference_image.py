@@ -182,7 +182,7 @@ def test_planner_sees_the_photo(monkeypatch):
     llm = GeminiLLM(replace(get_settings(), gemini_api_key="test"))
     seen = []
 
-    async def generate(model, system, contents):
+    async def generate(model, system, contents, **kw):
         seen.append(contents)
         return json.dumps(spec_dict(reference_view="side", size_source="estimate"))
 
@@ -192,9 +192,9 @@ def test_planner_sees_the_photo(monkeypatch):
     assert spec.reference_view == "front"
     part, user = seen[0]
     assert isinstance(part, types.Part) and part.inline_data.data == ref.data
-    assert "Reference photo: attached" in user and "name the object from the photo" in user
+    assert "Reference photos: attached" in user and "name the object from the photo" in user
     asyncio.run(llm.plan("a vase"))
-    assert seen[1][0].startswith("Object request: a vase\nReference photo: none")
+    assert seen[1][0].startswith("Object request: a vase\nReference photos: none")
 
 
 # ---------- a whole run ----------
@@ -257,6 +257,17 @@ def test_photo_drawing_that_fails_a_gate_falls_back_to_words(tmp_path, monkeypat
     assert "used for the plan only" in (tmp_path / "report.md").read_text()
 
 
+def test_iphone_heic_photo_is_read():
+    """iPhones save HEIC, which Pillow alone cannot open (pillow-heif reads it)."""
+    raw = png_bytes(Image.new("RGB", (4032, 3024), (30, 120, 200)), "HEIF")
+    assert raw[4:12] == b"ftypheic"
+    ref = ri.load(raw)
+    assert ref.mime == "image/jpeg" and (ref.width, ref.height) == (1600, 1200)
+    # a browser that cannot place the file sends it untyped
+    untyped = "data:application/octet-stream;base64," + base64.b64encode(raw).decode()
+    assert ri.from_data_url(untyped).mime == "image/jpeg"
+
+
 # ---------- the web endpoint ----------
 
 def test_generate_refuses_bad_pictures_before_starting():
@@ -267,3 +278,18 @@ def test_generate_refuses_bad_pictures_before_starting():
     r = c.post("/api/generate", json={"description": "", "image": "data:image/png;base64,aGVsbG8="})
     assert r.status_code == 400 and "reference photo" in r.json()["detail"]
     assert c.post("/api/generate", json={"description": " "}).status_code == 422
+
+
+def test_photo_endpoint_converts_what_the_browser_cannot_open():
+    """Chrome and Firefox cannot decode HEIC, so the page sends the file here for a JPEG."""
+    from fastapi.testclient import TestClient
+
+    from dotmesh.server import app
+    c = TestClient(app)
+    heic = png_bytes(Image.new("RGB", (3000, 2000), (200, 60, 40)), "HEIF")
+    r = c.post("/api/photo", json={"image": "data:image/heic;base64," + base64.b64encode(heic).decode()})
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["image"].startswith("data:image/jpeg;base64,/9j/") and (body["width"], body["height"]) == (1600, 1067)
+    bad = c.post("/api/photo", json={"image": "data:image/heic;base64,aGVsbG8="})
+    assert bad.status_code == 400 and "reference photo" in bad.json()["detail"]

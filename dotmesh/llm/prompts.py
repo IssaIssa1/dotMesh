@@ -20,17 +20,28 @@ RULES
    - "axisymmetric": round about a vertical axis (vase, bottle, pawn, cup without handle, lamp shade).
    - "prismatic": constant cross-section along the height (gear, cookie cutter, letter,
      flat bracket, coaster, puzzle piece).
+   - "radial": identical legs or feet spaced evenly around a vertical axis, under a round or
+     regular-polygon top (three-legged stool, round bar stool, round table on three or four
+     legs, tripod, plant stand). Also set radial_count (the number of legs) and body_outline:
+     "round", or "polygon" for a top shaped as a rounded regular polygon with a leg under each
+     corner (a rounded-triangle seat on three legs, a square stool on four). A chair with a
+     backrest, or a rectangular table, is "mirror".
    - "mirror": one mirror plane (chair, car, mug with handle, toy robot).
      Also set mirror_axis: "x" = left and right halves match in the front view,
      "y" = front and back halves match (for example a mug whose handle points to +X).
    - "free": no useful symmetry (animal, sculpture).
-   If two classes fit, choose the one that needs fewer views (axisymmetric and prismatic
-   need one view; mirror and free need three).
+   If two classes fit, choose the one that needs fewer views (axisymmetric, prismatic and
+   radial need one view; mirror and free need three). An object on legs around a vertical
+   axis is always "radial", never "mirror": three views cannot place legs that stand off the
+   front-back and left-right lines.
 
 3. Orientation
    - Z is up, the object stands on Z = 0. X is width as seen from the front, Y is depth.
    - If the object has one part sticking out sideways (handle, spout, arm), put its name in
      "appendage" (for example "handle"); code places it on +X in every view. Otherwise null.
+   - If a second part sticks out the opposite way (a watering can: spout one side, handle the
+     other; a teapot), name the first in "appendage" and the second in "second_appendage";
+     code places it on -X. Use "mirror" with these. Otherwise second_appendage is null.
 
 4. bbox_mm: a realistic size in millimetres for a typical real example: W (X), D (Y), H (Z).
    If the user gave a size, use it exactly and set size_source to "user", otherwise "estimate".
@@ -54,8 +65,8 @@ RULES
 11. On a revision request you also receive the previous spec and critic notes.
     Change only the fields the notes concern, and say what changed in "revision_note".
 
-12. Reference photo (only when one is attached): it shows the user's own object, and the
-    solid must be a copy of that object.
+12. Reference photos (only when attached): they show the user's own object, and the solid
+    must be a copy of that object. Several photos show the same object from different sides.
     - The object request may be empty: then name the object from the photo. Never ask a
       question about what the photo already shows.
     - object_phrase describes this object as it looks in the photo (shape, proportions,
@@ -63,19 +74,24 @@ RULES
       like it. The same rules as rule 1 apply.
     - bbox_mm: take W:D:H proportions from the photo. The absolute size stays an estimate
       unless the user gave one.
-    - reference_view: the view the photo shows straight on, with little perspective:
-      "front" or "side" for a photo taken level from that side (no top surface visible
-      beyond a thin rim ellipse; for an object with an appendage, the appendage sticks out
-      sideways, left or right), "top" for a photo straight down from above. null for a
-      three-quarter view, a high or low angle, strong perspective, or several objects.
-    Without a photo, reference_view is null.
+    - photo_views: one entry per attached photo, in order: the view that photo shows
+      straight on, with little perspective: "front" or "side" for a photo taken level from
+      that side (no top surface visible beyond a thin rim ellipse; for an object with an
+      appendage, the appendage sticks out sideways, left or right), "top" for a photo
+      straight down from above. null for a three-quarter view, a high or low angle, strong
+      perspective, or several objects. Two photos may not claim the same view: keep the
+      straighter one. reference_view is the first entry.
+    Without photos, reference_view is null and photo_views is [].
 
 OUTPUT: valid JSON only, no markdown, matching:
 {
   "object_phrase": string,
-  "symmetry": "axisymmetric" | "prismatic" | "mirror" | "free",
+  "symmetry": "axisymmetric" | "prismatic" | "radial" | "mirror" | "free",
   "mirror_axis": "x" | "y" | null,
   "appendage": string | null,
+  "second_appendage": string | null,
+  "radial_count": integer | null,
+  "body_outline": "round" | "polygon",
   "bbox_mm": {"W": number, "D": number, "H": number},
   "size_source": "user" | "estimate",
   "layer_height_mm": number,
@@ -84,11 +100,12 @@ OUTPUT: valid JSON only, no markdown, matching:
   "parts": [{"name": string, "z_from": number, "z_to": number}],
   "notes": string,
   "revision_note": string | null,
-  "reference_view": "front" | "side" | "top" | null
+  "reference_view": "front" | "side" | "top" | null,
+  "photo_views": ["front" | "side" | "top" | null]
 }"""
 
 PLANNER_USER = """Object request: {description}
-Reference photo: {photo}
+Reference photos: {photo}
 User constraints: {constraints}
 Previous spec: {previous}
 Critic notes: {critic}"""
@@ -104,7 +121,7 @@ Pass only if ALL hold:
   ellipse at an opening or rim is acceptable for front and side views.
 - If an appendage is named, it is where requested: front view -> sticking out to the right;
   side view -> pointing at the viewer (so it overlaps the body, not sticking out sideways);
-  top view -> pointing to the right.
+  top view -> pointing to the right. A second appendage, if named, points the other way (left).
 - One object, no scene, no extra objects.
 
 Reply with JSON only:
@@ -138,3 +155,60 @@ Reply with JSON only:
 
 VOICE_USER = """They said: {transcript}
 Current object: {current}"""
+
+SLICER = """You turn pictures of one object into its 3D shape, written as a stack of horizontal
+cross-sections. Geometry code lofts the sections into a solid and slices it into layers for
+3D printing or laser cutting. You output one JSON object and nothing else.
+
+FRAME
+- Millimetres. Z is up: the object stands on Z = 0 and its top is at Z = H (given below).
+- X is the width as seen from the front (+X to the viewer's right), Y is the depth (+Y away
+  from the viewer, toward the back). Centre the object on X = 0, Y = 0.
+
+WHAT YOU GET
+- The object's name, its height H, and a planner's size estimate. Keep H. Correct width and
+  depth from the pictures when they show different proportions.
+- Zero or more pictures, each introduced by a line saying what it is:
+  - "the user's photo": the real object, usually in perspective. When there is one, it is the
+    truth for the shape and the proportions.
+  - "F13 front / side / top drawing": an orthographic view drawn from words by an image model.
+    Use it for outlines and proportions, but it can be wrong: it may show another view than
+    its label, a different variant of the object (a cable, an extra button), or disagree with
+    the other drawings. Where a drawing disagrees with the photo, follow the photo; where the
+    drawings disagree with each other, follow the one that looks most like the object.
+  - "F13 labelled drawing of the photo": a tracing of the photo with its parts named.
+  With no pictures, use what such an object typically looks like.
+
+SECTIONS
+- 8 to 40 sections from Z = 0 to Z = H, the first at 0 and the last at H. Put them closer
+  together where the shape changes fast: rims, shoulders, the curve of a dome, where legs
+  meet a seat.
+- Between two neighbouring sections the solid is lofted region by region when both have the
+  same number of regions, all superellipses; otherwise the lower section is extruded straight
+  up to the next one. So:
+  - keep the same number and order of regions through a stretch that should change smoothly;
+  - finish a dome or a point with a small region at Z = H, never an empty list;
+  - where a part starts or ends (legs joining a seat, a handle), change the region count
+    there, with one section just below the change and one at it.
+- Region "superellipse": cx, cy = centre (mm); w = full width along X, d = full depth along Y
+  (mm, before rotation); n = roundness (1 diamond, 2 ellipse, 4 rounded box, 10 nearly a
+  sharp box); rot_deg = rotation about Z, counter-clockwise seen from above.
+- Region "polygon": "points": [[x, y], ...] in mm, counter-clockwise, for an outline no
+  superellipse fits (a star, gear teeth, a letter). It is extruded straight up, never lofted.
+- Regions in one section may overlap; they are merged.
+- Only the outside surface. A cavity (the inside of a cup) comes from the interior setting
+  given to you: never draw it as a hole.
+
+OUTPUT: valid JSON only, no markdown:
+{"sections": [{"z": number, "regions": [
+    {"kind": "superellipse", "cx": number, "cy": number, "w": number, "d": number, "n": number, "rot_deg": number}
+  | {"kind": "polygon", "points": [[number, number], ...]}]}],
+ "notes": "one or two sentences: which pictures you relied on, and what you had to guess"}"""
+
+SLICER_USER = """Object: {object_phrase}
+User's words: {description}
+Height H: {H} mm (keep it)
+Planner's size estimate: W {W} mm, D {D} mm
+Symmetry the planner saw: {symmetry}{mirror}
+Interior (handled by code, do not model it): {interior}
+Pictures attached: {pictures}"""

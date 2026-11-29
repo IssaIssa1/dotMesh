@@ -48,6 +48,14 @@
   .photo img { width: 56px; height: 56px; object-fit: contain; background: #fff; border-radius: var(--r-sm); flex: none; }
   .photo span { flex: 1; }
   .photo button { padding: 3px 9px; font-size: 12px; }
+  .photos { display: flex; flex-direction: column; gap: 6px; margin-top: 6px; }
+  .photos:empty { display: none; }
+  .photos .ph { display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--graphite); }
+  .photos img { width: 44px; height: 44px; object-fit: contain; background: #fff; border-radius: var(--r-sm); flex: none; }
+  .photos span { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .photos select { background: var(--field); color: var(--ink); border: 1px solid var(--rule); border-radius: var(--r-sm);
+    padding: 3px 4px; font: inherit; font-size: 12px; }
+  .photos button { padding: 3px 9px; font-size: 11.5px; }
   .row { display: flex; gap: 8px; margin-top: 8px; }
   .row label { flex: 1; font-size: 12px; color: var(--graphite); }
   .row input { margin-top: 3px; font-variant-numeric: tabular-nums; }
@@ -88,20 +96,28 @@
     text-wrap: balance; max-width: 22em; }
   .empty { position: absolute; inset: 0; display: grid; place-items: center; color: var(--mat-text); pointer-events: none;
     text-align: center; font-size: 16px; }
-  .hud { position: absolute; left: 16px; right: 16px; bottom: 16px; display: flex; flex-wrap: wrap; gap: 10px 14px; align-items: center;
+  .hud { position: absolute; left: 16px; right: 16px; bottom: 16px; display: flex; flex-wrap: wrap; gap: 10px 12px; align-items: center;
     background: var(--sheet); border-radius: var(--r-md); padding: 8px 10px; box-shadow: 0 6px 20px rgba(10,30,24,.35); }
   .hud .seg { display: flex; }
   .hud .seg button { border-radius: 0; }
   .hud .seg button:first-child { border-radius: var(--r-sm) 0 0 var(--r-sm); }
   .hud .seg button:last-child { border-radius: 0 var(--r-sm) var(--r-sm) 0; border-left: 0; }
   .hud label { display: flex; align-items: center; gap: 8px; font-size: 12.5px; color: var(--graphite); white-space: nowrap; }
-  .hud input[type=range] { width: 110px; accent-color: var(--mat); padding: 0; border: 0; background: none; }
-  .hud .grow { flex: 1; min-width: 120px; }
+  .hud input[type=range] { width: 90px; accent-color: var(--mat); padding: 0; border: 0; background: none; }
+  .hud .grow { flex: 1; min-width: 80px; }
 
   .pics { display: grid; gap: 10px; }
   .pics figure { margin: 0; background: #fff; border: 1px solid var(--rule); border-radius: var(--r-sm); overflow: hidden; }
   .pics img { width: 100%; display: block; }
   .pics figcaption { background: var(--field); color: var(--graphite); font-size: 12px; padding: 5px 8px; border-top: 1px solid var(--rule); }
+  .pics figure.pick { cursor: pointer; outline: 2px solid transparent; outline-offset: -2px; }
+  .pics figure.pick.on { outline-color: var(--mat); }
+  .pics figure.pick:hover { outline-color: var(--graphite); }
+  .pics .nopic { aspect-ratio: 4 / 3; display: grid; place-items: center; background: var(--field); color: var(--graphite); font-size: 12px; }
+  .pick-intro { font-size: 12px; color: var(--graphite); margin: 0; }
+  .pick-view h3 { font-size: 12px; color: var(--ink); margin: 8px 0 4px; font-weight: 600; }
+  .pick-view { display: grid; gap: 6px; margin-bottom: 6px; }
+  #buildPick { width: 100%; margin-top: 4px; }
 
   /* the layer in hand, drawn like a cut file: red hairline on a 10 mm bed grid */
   #layer { background-color: #fff; border: 1px solid var(--rule); border-radius: var(--r-sm); padding: 12px;
@@ -181,6 +197,31 @@
   .run .st.failed, .run .st.needs_input, .run .st.error { color: var(--bad); }
   .run .st.running { color: var(--warn); }
 
+  /* Gemini route + compare */
+  .gem { display: grid; grid-template-columns: 1fr 1fr; gap: 4px 8px; font-size: 12.5px; }
+  .gem label, .gemauto { display: flex; align-items: center; gap: 6px; color: var(--ink); cursor: pointer; }
+  .gem input, .gemauto input { width: auto; accent-color: var(--mat); margin: 0; }
+  .gemhint { font-size: 11.5px; color: var(--graphite); margin: 6px 0; }
+  .gemrow { display: flex; align-items: center; gap: 8px; margin-top: 6px; }
+  .gemrow .gemauto { flex: 1; font-size: 12.5px; }
+  .gemrow button { padding: 6px 10px; font-size: 12px; }
+  table.cmp { width: 100%; border-collapse: collapse; font-size: 11.5px; }
+  table.cmp th { text-align: left; color: var(--graphite); font-weight: 500; padding: 3px 4px; border-bottom: 1px solid var(--rule); }
+  table.cmp td { padding: 5px 4px; border-bottom: 1px solid var(--rule); vertical-align: top; }
+  table.cmp tr.pick { cursor: pointer; }
+  table.cmp tr.pick:hover td { background: var(--field); }
+  table.cmp tr.on td { background: rgba(36,73,63,.10); }
+  table.cmp td.num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+  table.cmp .sw { display: inline-block; width: 8px; height: 8px; border-radius: 2px; margin-right: 5px; }
+  table.cmp .src { color: var(--graphite); font-size: 10.5px; display: block; margin-top: 2px; }
+  table.cmp .err { color: var(--bad); }
+  table.cmp .wait { color: var(--warn); }
+  .cmpbar { display: flex; gap: 6px; margin-top: 8px; }
+  .cmpbar button { padding: 5px 10px; font-size: 12px; }
+  .cmplabel { position: absolute; transform: translate(-50%, 0); pointer-events: none; text-align: center;
+    font-size: 12px; color: var(--ink); background: var(--sheet); border: 0; box-shadow: 0 4px 14px rgba(10,30,24,.3);
+    border-radius: var(--r-md); padding: 4px 8px; white-space: nowrap; }
+  .cmplabel span { display: block; color: var(--graphite); font-size: 11px; }
   @media (max-width: 1100px) {
     .app { grid-template-columns: 290px 1fr; grid-template-rows: auto 1fr auto; }
     aside.right { grid-column: 1 / -1; border-left: 0; border-top: 1px solid var(--rule); max-height: 42vh; }
@@ -213,18 +254,31 @@
     <h2>Make something</h2>
     <textarea id="desc" placeholder="a ceramic vase with a narrow neck" aria-label="Describe an object"></textarea>
     <button type="button" class="ghost talk" id="talkDescribe" data-label="Describe it out loud"><span class="dot"></span><span class="lbl">Describe it out loud</span></button>
-    <label class="photo" id="photoBox" title="Drop, paste or pick a photo of your own object">
-      <input id="photo" type="file" accept="image/png,image/jpeg,image/webp,image/*">
-      <img id="photoPrev" alt="your reference photo" hidden>
-      <span id="photoHint"><b>+ Reference photo</b> (optional): your own object, shot straight on, plain background</span>
-      <button type="button" class="ghost" id="photoClear" hidden>Remove</button>
+    <label class="photo" id="photoBox" title="Drop, paste or pick photos of your own object">
+      <input id="photo" type="file" multiple accept="image/png,image/jpeg,image/webp,image/heic,image/heif,.heic,.heif,image/*">
+      <span id="photoHint"><b>+ Reference photos</b> (optional): your own object on a plain background, shot straight on: up to three, one per side (front, side, top)</span>
     </label>
+    <div class="photos" id="photoList"></div>
     <div class="row">
       <label>Height (mm)<input id="height" type="number" min="1" placeholder="auto"></label>
       <label>Layer (mm)<input id="layerh" type="number" min="0.1" step="0.1" placeholder="auto"></label>
     </div>
     <button id="go">Generate</button>
     <div class="chips" id="ideas" aria-label="Ideas to try"></div>
+    <h2>Gemini route</h2>
+    <div class="gem" id="gemInputs">
+      <label><input type="checkbox" value="photo"> your photo</label>
+      <label><input type="checkbox" value="front"> F13 front</label>
+      <label><input type="checkbox" value="side"> F13 side</label>
+      <label><input type="checkbox" value="top"> F13 top</label>
+      <label><input type="checkbox" value="labelled"> F13 labelled</label>
+    </div>
+    <div class="gemhint">Gemini gets only the ticked pictures and returns the object as cross-sections, built
+      next to the F13 solid. Nothing ticked: from words alone.</div>
+    <div class="gemrow">
+      <label class="gemauto"><input type="checkbox" id="gemAuto"> Also run on Generate</label>
+      <button class="ghost" id="gemRun" disabled title="Same F13 drawings, these pictures: a new variant of the open object">Run on this object</button>
+    </div>
     <h2>Progress</h2>
     <ul id="log"><li>Waiting for an idea.</li></ul>
     <h2>Recent</h2>
@@ -235,13 +289,14 @@
     <canvas id="c"></canvas>
     <div class="title" id="title"></div>
     <div class="empty" id="empty">Pick a recent object or generate a new one.</div>
+    <div id="cmplabels"></div>
     <section id="dev">
       <h3>F13 Espresso calls</h3>
       <div id="devhead">Pick a run or generate one.</div>
       <div id="devlist"></div>
     </section>
     <div class="hud">
-      <div class="seg"><button class="ghost on" id="mLayers">Layers</button><button class="ghost" id="mSolid">Solid</button></div>
+      <div class="seg"><button class="ghost on" id="mLayers">Layers</button><button class="ghost" id="mSolid">Solid</button><button class="ghost" id="mCompare" title="F13 and Gemini solids side by side">Compare</button></div>
       <label>Explode <input id="explode" type="range" min="1" max="4" step="0.01" value="1.6"></label>
       <label class="grow">Build <input id="build" type="range" min="0" max="1" step="1" value="1" style="width:100%"></label>
       <button class="ghost" id="play">Play</button>
@@ -251,6 +306,8 @@
   </main>
 
   <aside class="right">
+    <h2>Compare routes</h2>
+    <div id="cmp"><div class="gemhint">Pick an object.</div></div>
     <h2>Espresso drew</h2>
     <div class="pics" id="pics"></div>
     <h2>Layer</h2>

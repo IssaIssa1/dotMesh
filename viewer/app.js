@@ -1,6 +1,7 @@
 import * as THREE from "three";
 import { OrbitControls } from "three/addons/controls/OrbitControls.js";
 import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
+import { toCreasedNormals } from "three/addons/utils/BufferGeometryUtils.js";
 
 const $ = (id) => document.getElementById(id);
 const IDEAS = ["a ceramic vase with a narrow neck", "a chess pawn", "a star-shaped cookie cutter",
@@ -67,42 +68,60 @@ function layerColor(t, i) {
 }
 
 // ---------- loading a run ----------
+// A run has one F13 solid and any number of Gemini variants (runs/<id>/variants/<vid>/), each
+// with the same files (slices/manifest.json, mesh.glb, mesh.stl): showModel draws one of them.
 async function loadRun(id) {
   setDevRun(id);
   const res = await (await fetch(`/runs/${id}/result.json`)).json();
   if (res.status === "failed") { log(`That run failed: ${res.error}`, "err"); return; }
-  const man = await (await fetch(`/runs/${id}/slices/manifest.json`)).json();
-  clearScene();
-  Object.assign(state, { id, res, man, selected: -1, hovered: -1 });
+  Object.assign(state, { id, res, variants: [], model: null });
+  clearTimeout(state.varTimer);
   $("empty").style.display = "none";
-  $("title").innerHTML = `<b>${esc(res.spec.object_phrase)}</b>${res.spec.bbox_mm.W.toFixed(0)} × ${res.spec.bbox_mm.D.toFixed(0)} × ${res.spec.bbox_mm.H.toFixed(0)} mm, ${man.layer_count} layers of ${man.layer_height_mm} mm<span class="badge ${res.status}">${res.status.replace("_", " ")}</span>`;
   document.querySelectorAll(".run").forEach((e) => e.classList.toggle("sel", e.dataset.id === id));
-  fetch(`/runs/${id}/lineage.json`).then((r) => (r.ok ? r.json() : null)).then((l) => {
-    if (l && state.id === id) $("title").insertAdjacentHTML("beforeend", `<span class="lineage">Changed by voice: ${esc(l.change || "new description")}</span>`);
-  }).catch(() => {});
+  state.lineage = await fetch(`/runs/${id}/lineage.json`).then((r) => (r.ok ? r.json() : null)).catch(() => null);
   $("talkChange").disabled = !!recording;
-  renderPanels(res, man);
+  $("gemRun").disabled = !hasModel(res);
+  renderPanels(res);
+  renderCompare();
+  await showModel(null);
+  refreshVariants();
+}
 
-  const { W, D, H } = man.bbox_mm;
-  const size = Math.max(W, D, H);
-  grid.scale.setScalar(size * 2.2);
-  controls.target.set(0, H * 0.75, 0);
-  const back = Math.max(1, 1.3 / camera.aspect); // tall, narrow screens need the camera further out
-  camera.position.set(size * 1.6 * back, H * 1.3 + size * 0.5 * back, size * 1.9 * back);
-  camera.near = size / 200; camera.far = size * 50; camera.updateProjectionMatrix();
+const routeName = (v) => (v ? `Gemini route from ${v.inputs.length ? v.inputs.join(" + ") : "words only"}` : "F13 route");
+
+async function showModel(vid) {
+  const id = state.id, res = state.res;
+  const v = vid ? state.variants.find((x) => x.id === vid) : null;
+  if (vid && (!v || v.status !== "done")) return;
+  const base = vid ? `/runs/${id}/variants/${vid}` : `/runs/${id}`;
+  const man = await (await fetch(`${base}/slices/manifest.json`)).json();
+  if (id !== state.id) return; // another run was picked meanwhile
+  clearScene();
+  Object.assign(state, { man, model: vid, base, selected: -1, hovered: -1 });
+  const b = man.bbox_mm;
+  $("title").innerHTML = `<b>${esc(res.spec.object_phrase)}</b>${routeName(v)}, ${b.W.toFixed(0)} × ${b.D.toFixed(0)} × ${b.H.toFixed(0)} mm, ` +
+    `${man.layer_count} layers of ${man.layer_height_mm} mm` +
+    (v ? "" : `<span class="badge ${res.status}">${res.status.replace("_", " ")}</span>`) +
+    (state.lineage ? `<span class="lineage">Changed by voice: ${esc(state.lineage.change || "new description")}</span>` : "");
+  renderDownloads();
+  renderNotes();
+  renderCompare();
+
+  const { W, D, H } = b;
+  if (state.mode !== "compare") frameModel(b);
 
   // solid + ghost
-  const gltf = await new GLTFLoader().loadAsync(`/runs/${id}/mesh.glb`);
-  const geo = [];
-  gltf.scene.traverse((o) => { if (o.isMesh) geo.push(o.geometry); });
-  state.solid = new THREE.Mesh(geo[0], new THREE.MeshStandardMaterial({ color: 0xd8b47f, roughness: 0.7, metalness: 0 }));
-  state.ghost = new THREE.Mesh(geo[0], new THREE.MeshBasicMaterial({ color: 0xd9e6df, wireframe: true, transparent: true, opacity: 0.07 }));
+  const geom = await loadGeometry(`${base}/mesh.glb`);
+  if (id !== state.id || state.model !== vid) return;
+  state.solid = new THREE.Mesh(geom, new THREE.MeshStandardMaterial({ color: vid ? GEM_COLORS[0] : F13_COLOR, roughness: 0.7, metalness: 0 }));
+  state.ghost = new THREE.Mesh(geom, new THREE.MeshBasicMaterial({ color: 0xd9e6df, wireframe: true, transparent: true, opacity: 0.07 }));
   state.group.add(state.solid, state.ghost);
 
   // plates
   const step = Math.max(1, Math.ceil(man.layers.length / MAX_PLATES));
   const shown = man.layers.filter((_, i) => i % step === 0);
-  const texts = await Promise.all(shown.map((l) => fetch(`/runs/${id}/slices/${l.file}`).then((r) => r.text())));
+  const texts = await Promise.all(shown.map((l) => fetch(`${base}/slices/${l.file}`).then((r) => r.text())));
+  if (id !== state.id || state.model !== vid) return;
   state.layerSvgs = texts;
   const thick = man.layer_height_mm * step * 0.82;
   state.half = thick / 2;
@@ -121,8 +140,21 @@ async function loadRun(id) {
   });
   $("build").max = state.plates.length;
   setBuild(state.plates.length);
-  setMode(state.mode);
+  setMode(state.mode === "compare" ? "layers" : state.mode);
   selectPlate(Math.floor(state.plates.length * 0.5));
+}
+
+// The GLBs carry no normals, and a lit material without them renders black: creased
+// normals keep curves smooth and the hull's edges sharp.
+async function loadGeometry(url) {
+  const gltf = await new GLTFLoader().loadAsync(url);
+  const geo = [];
+  gltf.scene.traverse((o) => { if (o.isMesh) geo.push(o.geometry); });
+  const g = geo[0];
+  if (!g || g.attributes.normal) return g;
+  const creased = toCreasedNormals(g, Math.PI / 6);
+  g.dispose();
+  return creased;
 }
 
 function clearScene() {
@@ -151,6 +183,7 @@ function layoutPlates(now = performance.now()) {
     p.position.y = y;
   }
   if (state.solid) state.solid.visible = state.mode === "solid";
+  state.cmp.visible = state.mode === "compare";
   if (state.ghost) {
     state.ghost.visible = state.mode === "layers";
     state.ghost.scale.y = e; // the ghost stretches with the explode factor
@@ -158,14 +191,31 @@ function layoutPlates(now = performance.now()) {
 }
 
 function setMode(m) {
+  const was = state.mode;
   state.mode = m;
   $("mLayers").classList.toggle("on", m === "layers");
   $("mSolid").classList.toggle("on", m === "solid");
+  $("mCompare").classList.toggle("on", m === "compare");
+  if (m === "compare") buildCompare();
+  else {
+    $("cmplabels").innerHTML = "";
+    if (was === "compare" && state.man) frameModel(state.man.bbox_mm);
+  }
 }
 function setBuild(k) { state.build = k; $("build").value = k; }
 
+function frameModel({ W, D, H }) {
+  const size = Math.max(W, D, H);
+  grid.scale.setScalar(size * 2.2);
+  controls.target.set(0, H * 0.75, 0);
+  const back = Math.max(1, 1.3 / camera.aspect); // tall, narrow screens need the camera further out
+  camera.position.set(size * 1.6 * back, H * 1.3 + size * 0.5 * back, size * 1.9 * back);
+  camera.near = size / 200; camera.far = size * 50; camera.updateProjectionMatrix();
+}
+
 $("mLayers").onclick = () => setMode("layers");
 $("mSolid").onclick = () => setMode("solid");
+$("mCompare").onclick = () => setMode("compare");
 $("explode").oninput = (e) => { state.explode = +e.target.value; };
 $("build").oninput = (e) => { state.buildAnim = null; setBuild(+e.target.value); selectPlate(Math.max(0, +e.target.value - 1)); };
 $("play").onclick = () => {
@@ -200,20 +250,194 @@ function selectPlate(i) {
 }
 
 // ---------- panels ----------
-function renderPanels(res, man) {
+function renderPanels(res) {
   const figs = [];
-  if (res.reference_image) figs.push(`<figure><img src="/runs/${res.id}/${res.reference_image}" alt="your photo"><figcaption>your photo</figcaption></figure>`);
+  const photos = res.reference_images || (res.reference_image ? [res.reference_image] : []);
+  photos.forEach((name, k) => {
+    const v = (res.spec.photo_views || [])[k];
+    const traced = v && res.views[v]?.from_image;
+    figs.push(`<figure><img src="/runs/${res.id}/${name}" alt="your photo"><figcaption>your photo` +
+      (traced ? ` (traced for the ${v} view)` : photos.length > 1 ? " (shaped the plan)" : "") + `</figcaption></figure>`);
+  });
   figs.push(...Object.entries(res.views).map(([v, info]) =>
     `<figure><img src="/runs/${res.id}/${info.png}" alt="${v} view"><figcaption>${v} view (${info.from_image ? "traced from your photo, " : ""}used for the shape)</figcaption></figure>`));
   if (res.reference) figs.push(`<figure><img src="/runs/${res.id}/${res.reference}" alt="reference"><figcaption>${res.reference_image ? "Espresso's labelled drawing of your photo" : "reference picture"}</figcaption></figure>`);
   $("pics").innerHTML = figs.join("");
+}
+
+// downloads and notes follow the model on screen: the F13 solid or a Gemini variant
+function renderDownloads() {
+  const id = state.id, vid = state.model, base = state.base;
   $("dl").innerHTML = [
-    [`/runs/${res.id}/mesh.stl`, "STL (print)"], [`/runs/${res.id}/mesh.glb`, "GLB (3D)"],
-    [`/api/runs/${res.id}/slices.zip`, "Slices ZIP"], [`/runs/${res.id}/report.md`, "Report"],
+    [`${base}/mesh.stl`, "STL (print)"], [`${base}/mesh.glb`, "GLB (3D)"],
+    [`/api/runs/${id}/slices.zip${vid ? `?variant=${encodeURIComponent(vid)}` : ""}`, "Slices ZIP"],
+    vid ? [`${base}/sections.json`, "Sections"] : [`/runs/${id}/report.md`, "Report"],
   ].map(([h, t]) => `<a href="${h}" download>${t}</a>`).join("");
-  const notes = [...(res.notes || []), ...(res.best_effort || [])];
+}
+
+function renderNotes() {
+  const v = state.model && state.variants.find((x) => x.id === state.model);
+  const notes = v ? [v.gemini_notes ? `Gemini: ${v.gemini_notes}` : "", ...(v.notes || [])].filter(Boolean)
+    : [...(state.res.notes || []), ...(state.res.best_effort || [])];
   $("meta").innerHTML = notes.length ? `<h2>Notes</h2><ul class="notes">${notes.map((n) => `<li>${esc(n)}</li>`).join("")}</ul>` : "";
 }
+
+// ---------- Gemini route: variants, the compare table, side by side ----------
+// F13 is birch; Gemini variants are acrylic tints that read on the green mat (no greens)
+const F13_COLOR = 0xd8b47f;
+const GEM_COLORS = [0x9cc6e4, 0xc0a8f0, 0xf2d36b, 0xf0a8cc, 0xf4f6f2, 0x86dcd0];
+const gemColor = (i) => GEM_COLORS[i % GEM_COLORS.length];
+const hex = (c) => `#${c.toString(16).padStart(6, "0")}`;
+const doneVariants = () => state.variants.filter((v) => v.status === "done");
+state.variants = [];
+state.cmp = new THREE.Group();
+scene.add(state.cmp);
+state.cmpKey = "";
+
+async function refreshVariants() {
+  const id = state.id;
+  clearTimeout(state.varTimer);
+  if (!id) return;
+  let list;
+  try { list = await (await fetch(`/api/runs/${id}/gemini`)).json(); } catch { list = state.variants; }
+  if (id !== state.id) return;
+  const before = JSON.stringify(state.variants.map((v) => [v.id, v.status, v.message]));
+  state.variants = list;
+  if (JSON.stringify(list.map((v) => [v.id, v.status, v.message])) !== before) {
+    for (const v of list) {
+      const old = state.seenVariants?.[v.id];
+      if (old && old !== v.status && v.status === "done") log(`Gemini (${v.inputs.join(" + ") || "words only"}) finished in ${v.seconds} s`);
+      if (old && old !== v.status && v.status === "failed") log(`Gemini (${v.inputs.join(" + ") || "words only"}) failed: ${v.message}`, "err");
+    }
+    state.seenVariants = Object.fromEntries(list.map((v) => [v.id, v.status]));
+    renderCompare();
+    if (state.mode === "compare") buildCompare();
+  }
+  // keep polling while one runs, or while a variant asked for at Generate has not started yet
+  const waiting = state.expect && state.expect.id === id && Date.now() < state.expect.until && !list.length;
+  if (list.some((v) => v.status === "running") || waiting) state.varTimer = setTimeout(refreshVariants, 2500);
+}
+
+function renderCompare() {
+  const res = state.res;
+  if (!res) return;
+  const sz = (b) => b ? `${b.W.toFixed(0)}×${b.D.toFixed(0)}×${b.H.toFixed(0)}` : "–";
+  const vol = (m) => (m ? `${(m.volume_mm3 / 1000).toFixed(1)} cm³` : "–");
+  const f13 = { bbox: res.spec?.bbox_mm, mesh: res.mesh };
+  const rows = [`<tr class="pick${state.model ? "" : " on"}" data-v="">
+      <td><span class="sw" style="background:#d8b47f"></span>F13<span class="src">F13 drawings → solid</span></td>
+      <td class="num">${sz(f13.bbox)}</td><td class="num">${vol(f13.mesh)}</td><td class="num">1.00</td><td class="num">${res.seconds ?? "–"} s</td></tr>`];
+  let k = 0;
+  for (const v of state.variants) {
+    const color = v.status === "done" ? hex(gemColor(k++)) : "transparent";
+    const src = `${v.inputs.length ? v.inputs.join(" + ") : "words only"}${v.missing?.length ? ` (not in run: ${v.missing.join(", ")})` : ""}`;
+    if (v.status !== "done") {
+      rows.push(`<tr><td><span class="sw" style="background:${color}"></span>Gemini<span class="src">${esc(src)}</span></td>
+        <td colspan="4" class="${v.status === "failed" ? "err" : "wait"}">${esc(v.status === "failed" ? v.message || "failed" : `${v.message || "running"}…`)}</td></tr>`);
+      continue;
+    }
+    const ag = v.agreement;
+    rows.push(`<tr class="pick${state.model === v.id ? " on" : ""}" data-v="${esc(v.id)}">
+      <td><span class="sw" style="background:${color}"></span>Gemini<span class="src">${esc(src)}</span></td>
+      <td class="num">${sz(v.bbox_mm)}</td><td class="num">${vol(v.mesh)}</td>
+      <td class="num" title="${ag ? `volume overlap with the F13 solid (${esc(ag.orientation)}); volume ${ag.volume_ratio}× F13's` : ""}">${ag ? ag.iou.toFixed(2) : "–"}</td>
+      <td class="num">${v.seconds} s</td></tr>`);
+  }
+  $("cmp").innerHTML = `<table class="cmp"><tr><th>Route</th><th>W×D×H mm</th><th>Volume</th><th title="volume IoU with the F13 solid">IoU F13</th><th>Time</th></tr>${rows.join("")}</table>` +
+    `<div class="cmpbar"><button class="ghost${state.mode === "compare" ? " on" : ""}" id="cmpShow" ${doneVariants().length ? "" : "disabled"}>Side by side</button></div>` +
+    (state.variants.length ? "" : `<div class="gemhint">No Gemini variant yet: tick pictures on the left and press “Run on this object”.</div>`);
+  $("cmp").querySelectorAll("tr.pick").forEach((tr) => { tr.onclick = () => showModel(tr.dataset.v || null); });
+  $("cmpShow").onclick = () => setMode("compare");
+}
+
+// the F13 solid and every finished variant in a row, same scale, one label each
+async function buildCompare() {
+  const id = state.id, res = state.res;
+  if (!id) return;
+  const items = [{ key: "f13", url: `/runs/${id}/mesh.glb`, color: F13_COLOR, name: "F13", sub: `${res.seconds ?? "?"} s` }];
+  doneVariants().forEach((v, i) => items.push({ key: v.id, url: `/runs/${id}/variants/${v.id}/mesh.glb`, color: gemColor(i),
+    name: `Gemini · ${v.inputs.join(" + ") || "words only"}`, sub: v.agreement ? `IoU with F13 ${v.agreement.iou.toFixed(2)}` : "" }));
+  const key = id + "|" + items.map((it) => it.key).join(",");
+  if (key === state.cmpKey) { frameCompare(); return; }
+  state.cmpKey = key;
+  const geoms = await Promise.all(items.map((it) => loadGeometry(it.url).catch(() => null)));
+  if (state.cmpKey !== key) return;
+  for (const o of [...state.cmp.children]) { state.cmp.remove(o); o.geometry?.dispose?.(); o.material?.dispose?.(); }
+  const boxes = geoms.map((g) => { if (!g) return null; g.computeBoundingBox(); return g.boundingBox; });
+  const widest = Math.max(...boxes.filter(Boolean).map((b) => b.max.x - b.min.x), 1);
+  const gap = widest * 0.35;
+  let x = 0;
+  state.cmpItems = [];
+  items.forEach((it, i) => {
+    const b = boxes[i];
+    if (!b) return;
+    const w = b.max.x - b.min.x;
+    const m = new THREE.Mesh(geoms[i], new THREE.MeshStandardMaterial({ color: it.color, roughness: 0.55, metalness: 0.05 }));
+    m.position.set(x + w / 2 - (b.min.x + b.max.x) / 2, -b.min.y, -(b.min.z + b.max.z) / 2);
+    state.cmp.add(m);
+    state.cmpItems.push({ ...it, mesh: m, top: b.max.y - b.min.y, cx: x + w / 2 });
+    x += w + gap;
+  });
+  const total = x - gap;
+  state.cmp.children.forEach((m) => { m.position.x -= total / 2; });
+  state.cmpItems.forEach((c) => { c.cx -= total / 2; });
+  state.cmpSpan = { total, H: Math.max(...state.cmpItems.map((c) => c.top), 1) };
+  $("cmplabels").innerHTML = state.cmpItems.map((c, i) =>
+    `<div class="cmplabel" id="cl${i}" style="border-color:${hex(c.color)}">${esc(c.name)}${c.sub ? `<span>${esc(c.sub)}</span>` : ""}</div>`).join("");
+  frameCompare();
+}
+
+function frameCompare() {
+  if (!state.cmpSpan || state.mode !== "compare") return;
+  const { total, H } = state.cmpSpan;
+  const size = Math.max(total, H);
+  grid.scale.setScalar(size * 1.6);
+  controls.target.set(0, H * 0.3, 0);
+  camera.position.set(0, H * 1.2 + size * 0.4, size * 1.45);
+  camera.near = size / 400; camera.far = size * 50; camera.updateProjectionMatrix();
+  controls.autoRotate = false;
+}
+
+const _v = new THREE.Vector3();
+function placeCompareLabels() {
+  if (state.mode !== "compare" || !state.cmpItems) return;
+  const r = canvas.getBoundingClientRect();
+  state.cmpItems.forEach((c, i) => {
+    const el = $(`cl${i}`);
+    if (!el) return;
+    _v.set(c.cx, 0, state.cmpSpan.total * 0.04 + 1).project(camera); // just in front of the base
+    el.style.left = `${((_v.x + 1) / 2) * r.width}px`;
+    el.style.top = `${((1 - _v.y) / 2) * r.height + 8}px`;
+  });
+}
+
+// ---------- Gemini controls ----------
+const GEM_KEY = "dotmesh.gemini";
+const gemSaved = (() => { try { return JSON.parse(localStorage.getItem(GEM_KEY)) || {}; } catch { return {}; } })();
+const gemBoxes = [...$("gemInputs").querySelectorAll("input")];
+gemBoxes.forEach((b) => { b.checked = (gemSaved.inputs || ["photo", "front", "side", "top"]).includes(b.value); });
+$("gemAuto").checked = gemSaved.auto ?? true;
+const gemInputs = () => gemBoxes.filter((b) => b.checked).map((b) => b.value);
+const saveGem = () => localStorage.setItem(GEM_KEY, JSON.stringify({ inputs: gemInputs(), auto: $("gemAuto").checked }));
+gemBoxes.forEach((b) => { b.onchange = saveGem; });
+$("gemAuto").onchange = saveGem;
+
+$("gemRun").onclick = async () => {
+  if (!state.id) return;
+  const inputs = gemInputs();
+  $("gemRun").disabled = true;
+  try {
+    const r = await fetch(`/api/runs/${state.id}/gemini`, { method: "POST", headers: { "Content-Type": "application/json" },
+                                                           body: JSON.stringify({ inputs }) });
+    if (!r.ok) throw new Error((await r.json().catch(() => ({}))).detail || r.statusText);
+    log(`Gemini (${inputs.join(" + ") || "words only"}): asking for cross-sections; this takes a minute or two`);
+    await refreshVariants();
+  } catch (e) {
+    log(`Gemini could not start: ${e.message}`, "err");
+  } finally {
+    setTimeout(() => { $("gemRun").disabled = !state.res || !hasModel(state.res); }, 1200);
+  }
+};
 
 // ---------- generate + progress ----------
 function log(text, cls = "") {
@@ -227,70 +451,115 @@ function log(text, cls = "") {
 
 // ---------- reference photo ----------
 // Resized in the browser (long side 1600 px, JPEG on white) so a 12 MP phone photo uploads
-// fast and always lands under Espresso's 5 MB limit; the server checks it again.
+// fast and always lands under Espresso's 5 MB limit; the server checks it again. A picture
+// the browser cannot decode (an iPhone's HEIC, outside Safari) is converted by the server.
 const PHOTO_HINT = $("photoHint").innerHTML;
-state.image = null;
+const HEIC_NAME = /\.(heic|heif)$/i;
+const MAX_PHOTOS = 3;
+// each { src: JPEG data URL, name, view: "" (the planner decides) | "front" | "side" | "top" }
+state.images = [];
 
-async function setPhoto(file) {
+// Chrome can leave a HEIC file's type blank, so the name counts too.
+const isPicture = (file) => file.type.startsWith("image/") || HEIC_NAME.test(file.name || "");
+
+async function jpegInBrowser(file) {
+  const bmp = await createImageBitmap(file, { imageOrientation: "from-image" });
+  const k = Math.min(1, 1600 / Math.max(bmp.width, bmp.height));
+  const c = document.createElement("canvas");
+  c.width = Math.round(bmp.width * k);
+  c.height = Math.round(bmp.height * k);
+  const g = c.getContext("2d");
+  g.fillStyle = "#fff"; // a transparent product shot becomes white, not black
+  g.fillRect(0, 0, c.width, c.height);
+  g.drawImage(bmp, 0, 0, c.width, c.height);
+  return c.toDataURL("image/jpeg", 0.9);
+}
+
+const readAsDataURL = (file) => new Promise((ok, fail) => {
+  const r = new FileReader();
+  r.onload = () => ok(r.result);
+  r.onerror = () => fail(r.error);
+  r.readAsDataURL(file);
+});
+
+async function jpegOnServer(file) {
+  const r = await fetch("/api/photo", { method: "POST", headers: { "Content-Type": "application/json" },
+                                        body: JSON.stringify({ image: await readAsDataURL(file) }) });
+  if (!r.ok) throw new Error((await r.json().catch(() => ({}))).detail || r.statusText);
+  return (await r.json()).image;
+}
+
+async function addPhoto(file) {
   if (!file) return;
-  if (!file.type.startsWith("image/")) { log("That file is not a picture.", "err"); return; }
+  if (!isPicture(file)) { log("That file is not a picture.", "err"); return; }
+  if (state.images.length >= MAX_PHOTOS) { log(`Up to ${MAX_PHOTOS} photos: one per side.`, "err"); return; }
+  let src;
   try {
-    const bmp = await createImageBitmap(file, { imageOrientation: "from-image" });
-    const k = Math.min(1, 1600 / Math.max(bmp.width, bmp.height));
-    const c = document.createElement("canvas");
-    c.width = Math.round(bmp.width * k);
-    c.height = Math.round(bmp.height * k);
-    const g = c.getContext("2d");
-    g.fillStyle = "#fff"; // a transparent product shot becomes white, not black
-    g.fillRect(0, 0, c.width, c.height);
-    g.drawImage(bmp, 0, 0, c.width, c.height);
-    state.image = c.toDataURL("image/jpeg", 0.9);
+    src = await jpegInBrowser(file);
   } catch {
-    log("That picture could not be read; try a PNG, JPEG or WebP.", "err");
-    return;
+    try {
+      log(`Converting ${file.name || "the photo"}: this browser cannot open it`);
+      src = await jpegOnServer(file);
+    } catch (e) {
+      log(`That picture could not be read (${e.message}); try a PNG, JPEG, WebP or HEIC.`, "err");
+      return;
+    }
   }
-  $("photoPrev").src = state.image;
-  $("photoPrev").hidden = $("photoClear").hidden = false;
-  $("photoHint").innerHTML = `<b>${esc(file.name || "pasted photo")}</b>: the solid copies this object. Words are optional now.`;
+  state.images.push({ src, name: file.name || "pasted photo", view: "" });
+  renderPhotos();
 }
 
-function clearPhoto() {
-  state.image = null;
+const addPhotos = async (files) => { for (const f of [...(files || [])]) await addPhoto(f); };
+
+// Espresso draws a photo from the photo's own viewpoint, so a straight-on photo of a side it
+// cannot draw (a mouse from the front, a stool level from the side) is how that view is made.
+function renderPhotos() {
+  const opts = [["", "which side? (auto)"], ["front", "front"], ["side", "side (from the right)"], ["top", "top (from above)"]];
+  $("photoList").innerHTML = state.images.map((p, i) =>
+    `<div class="ph"><img src="${p.src}" alt="photo ${i + 1}"><span title="${esc(p.name)}">${esc(p.name)}</span>` +
+    `<select data-i="${i}">${opts.map(([v, t]) => `<option value="${v}"${p.view === v ? " selected" : ""}>${t}</option>`).join("")}</select>` +
+    `<button type="button" class="ghost" data-i="${i}">Remove</button></div>`).join("");
+  $("photoList").querySelectorAll("select").forEach((e) => { e.onchange = () => { state.images[+e.dataset.i].view = e.value; }; });
+  $("photoList").querySelectorAll("button").forEach((e) => { e.onclick = () => { state.images.splice(+e.dataset.i, 1); renderPhotos(); }; });
+  $("photoHint").innerHTML = state.images.length
+    ? `<b>+ Another photo</b>: ${state.images.length} of ${MAX_PHOTOS}. The solid copies this object; words are optional now.`
+    : PHOTO_HINT;
   $("photo").value = "";
-  $("photoPrev").hidden = $("photoClear").hidden = true;
-  $("photoHint").innerHTML = PHOTO_HINT;
 }
 
-$("photo").onchange = (e) => setPhoto(e.target.files[0]);
-$("photoClear").onclick = (e) => { e.preventDefault(); clearPhoto(); };
+$("photo").onchange = (e) => addPhotos(e.target.files);
 $("photoBox").addEventListener("dragover", (e) => { e.preventDefault(); $("photoBox").classList.add("drag"); });
 $("photoBox").addEventListener("dragleave", () => $("photoBox").classList.remove("drag"));
 $("photoBox").addEventListener("drop", (e) => {
   e.preventDefault();
   $("photoBox").classList.remove("drag");
-  setPhoto(e.dataTransfer.files[0]);
+  addPhotos(e.dataTransfer.files);
 });
 document.addEventListener("paste", (e) => {
-  const f = [...(e.clipboardData?.files || [])].find((x) => x.type.startsWith("image/"));
-  if (f) { e.preventDefault(); setPhoto(f); }
+  const fs = [...(e.clipboardData?.files || [])].filter((x) => x.type.startsWith("image/"));
+  if (fs.length) { e.preventDefault(); addPhotos(fs); }
 });
 
 async function generate(lineage = null) {
   const description = $("desc").value.trim();
-  if (!description && !state.image) return;
+  const n = state.images.length;
+  if (!description && !n) return;
   $("go").disabled = true;
   $("log").innerHTML = "";
   if (lineage) log(`Change by voice: ${lineage.change || "new description"}`);
-  log(state.image ? (description ? `“${description}” + your photo` : "your photo") : `“${description}”`);
+  const photos = n === 1 ? "your photo" : `${n} photos`;
+  log(n ? (description ? `“${description}” + ${photos}` : photos) : `“${description}”`);
   const body = { description };
   if (lineage) Object.assign(body, lineage);
-  if (state.image) body.image = state.image;
+  if (n) body.images = state.images.map((p) => ({ image: p.src, view: p.view || null }));
   if (+$("height").value) body.height_mm = +$("height").value;
   if (+$("layerh").value) body.layer_mm = +$("layerh").value;
+  if ($("gemAuto").checked) body.gemini_inputs = gemInputs();
   try {
     const r = await fetch("/api/generate", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
     if (!r.ok) throw new Error(await r.text());
     const { id } = await r.json();
+    if (body.gemini_inputs) state.expect = { id, until: Date.now() + 15 * 60 * 1000 };
     await follow(id);
   } catch (e) {
     log(String(e), "err");
@@ -299,9 +568,56 @@ async function generate(lineage = null) {
   }
 }
 
+// The run pauses at "choose": one drawing per view is offered, and the user picks which one
+// the solid is built from. The default (the first drawing that passes every check) is outlined.
+function renderChoices(id, ev) {
+  const { offers, auto } = ev;
+  const more = new Set(ev.more || []);
+  const picks = Object.fromEntries(Object.entries(auto).filter(([, i]) => i !== null && i !== undefined));
+  const caption = (o) => `${o.from_image ? "traced from your photo" : esc(o.label)} · ` +
+    (o.usable ? "passes the checks" : `fails ${esc(o.failed.join(", ") || "the visual check")}` +
+      (o.shows && !o.usable ? ` (shows: ${esc(o.shows)})` : ""));
+  const views = Object.keys(offers);
+  const ready = () => views.every((v) => v in picks) && Object.values(picks).filter((i) => i === -1).length <= 1;
+  $("pics").innerHTML = `<p class="pick-intro">Click the drawing each view should be built from. ` +
+    `Drawings that failed a check can be picked, but the solid may come out wrong.</p>` +
+    views.map((v) => `<div class="pick-view"><h3>${esc(v)} view</h3>` +
+      offers[v].map((o) => `<figure class="pick ${o.index === auto[v] ? "on" : ""}" data-view="${esc(v)}" data-index="${o.index}">` +
+        (o.png ? `<img src="/runs/${id}/${o.png}" alt="${esc(v)} drawing">` : `<div class="nopic">no picture</div>`) +
+        `<figcaption>${caption(o)}</figcaption></figure>`).join("") +
+      (ev.leave_out ? `<figure class="pick" data-view="${esc(v)}" data-index="-1">` +
+        `<div class="nopic">leave it out: build from the other two views</div></figure>` : "") +
+      (more.has(v) ? `<button class="ghost more" data-view="${esc(v)}">Draw another ${esc(v)} view</button>` : "") +
+      `</div>`).join("") +
+    `<button id="buildPick">Build the solid from these</button>`;
+  const sync = () => { $("buildPick").disabled = !ready(); };
+  $("pics").querySelectorAll("figure.pick").forEach((f) => f.onclick = () => {
+    picks[f.dataset.view] = +f.dataset.index;
+    $("pics").querySelectorAll(`figure.pick[data-view="${f.dataset.view}"]`).forEach((x) => x.classList.toggle("on", x === f));
+    sync();
+  });
+  $("pics").querySelectorAll("button.more").forEach((b) => b.onclick = async () => {
+    b.disabled = true;
+    b.textContent = "Drawing…";
+    const r = await fetch(`/api/runs/${id}/more`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ view: b.dataset.view }) });
+    if (!r.ok) { log(await r.text(), "err"); b.disabled = false; }
+  });
+  sync();
+  $("buildPick").onclick = async (e) => {
+    e.target.disabled = true;
+    e.target.textContent = "Building…";
+    const r = await fetch(`/api/runs/${id}/choose`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ views: picks }) });
+    if (!r.ok) {
+      log(await r.text(), "err");
+      e.target.disabled = false;
+      e.target.textContent = "Build the solid from these";
+    }
+  };
+}
+
 async function follow(id) {
   setDevRun(id);
-  let seen = 0, loaded = false, waits = 0;
+  let seen = 0, loaded = false, waits = 0, shownChoice = null;
   for (;;) {
     if (loaded && ++waits > 180) return; // the reference picture never came; stop polling
     await new Promise((r) => setTimeout(r, 900));
@@ -313,6 +629,11 @@ async function follow(id) {
     }
     if (s.stage === "needs_input") { log("Add that detail to the description and generate again.", "q"); return; }
     if (s.stage === "error") return;
+    const last = ev[ev.length - 1];
+    if (s.stage === "choose" && last?.offers && last.ts !== shownChoice) {
+      shownChoice = last.ts;
+      renderChoices(id, last);
+    }
     if (s.done && !loaded) {
       loaded = true;
       await refreshRuns();
@@ -320,7 +641,7 @@ async function follow(id) {
       $("play").click();
       if (s.reference) return;
     } else if (s.done && s.reference) {
-      renderPanels(await (await fetch(`/runs/${id}/result.json`)).json(), state.man);
+      if (state.id === id) { state.res = await (await fetch(`/runs/${id}/result.json`)).json(); renderPanels(state.res); }
       await refreshRuns();
       return;
     }
@@ -609,6 +930,7 @@ function tick(now) {
     if (a.k >= state.plates.length + 1) { state.buildAnim = null; setBuild(state.plates.length); }
   }
   if (state.man) layoutPlates(now);
+  placeCompareLabels();
   controls.update();
   renderer.render(scene, camera);
   requestAnimationFrame(tick);

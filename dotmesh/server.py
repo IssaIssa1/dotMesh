@@ -9,22 +9,29 @@ import io
 import json
 import zipfile
 from pathlib import Path
+from typing import Literal
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, model_validator
 
+from . import gemini_route
 from .config import ROOT, get_settings
 from .espresso import reference_image
 from .llm.gemini import get_llm
-from .pipeline import NeedsInput, new_run_dir, run
+from .pipeline import NeedsInput, new_run_dir, request_more, run, submit_choice
 from .speech import SpeechError, transcribe
 
 settings = get_settings()
 settings.runs_dir.mkdir(parents=True, exist_ok=True)
 app = FastAPI(title="dotMesh")
 _tasks: dict[str, asyncio.Task] = {}
+
+
+class PhotoIn(BaseModel):
+    image: str = Field(max_length=36_000_000)  # data URL (data:image/...;base64,...)
+    view: Literal["front", "side", "top"] | None = None  # the side it shows, if the user said
 
 
 class GenerateRequest(BaseModel):
@@ -36,13 +43,43 @@ class GenerateRequest(BaseModel):
     # set when a spoken change made this run from an earlier one
     parent: str | None = Field(default=None, max_length=200)
     change: str | None = Field(default=None, max_length=120)
+    # or several: one per side Espresso cannot draw well (front, side, top)
+    images: list[PhotoIn] = Field(default=[], max_length=3)
+    # also build it the Gemini way from these pictures (see gemini_route.py); None: don't
+    gemini_inputs: list[str] | None = None
 
     @model_validator(mode="after")
     def _something_to_draw(self) -> "GenerateRequest":
         self.description = self.description.strip()
-        if len(self.description) < 2 and not self.image:
+        if len(self.description) < 2 and not self.image and not self.images:
             raise ValueError("describe the object or attach a photo of it")
+        if self.gemini_inputs is not None:
+            self.gemini_inputs = gemini_route.ordered(self.gemini_inputs)
         return self
+
+
+class GeminiRequest(BaseModel):
+    inputs: list[str] = []
+
+    @model_validator(mode="after")
+    def _known(self) -> "GeminiRequest":
+        self.inputs = gemini_route.ordered(self.inputs)
+        return self
+
+
+class PhotoRequest(BaseModel):
+    image: str = Field(max_length=36_000_000)  # data URL, as for /api/generate
+
+
+@app.post("/api/photo")
+def photo(req: PhotoRequest):
+    """A picture the browser cannot decode itself (HEIC in Chrome and Firefox), returned as
+    the JPEG the run would use, for the preview and the upload."""
+    try:
+        image = reference_image.from_data_url(req.image)
+    except reference_image.BadImage as e:
+        raise HTTPException(400, f"reference photo: {e}") from e
+    return {"image": image.data_url(), "width": image.width, "height": image.height}
 
 
 def _run_dir(run_id: str) -> Path:
@@ -54,12 +91,14 @@ def _run_dir(run_id: str) -> Path:
 
 @app.post("/api/generate")
 async def generate(req: GenerateRequest):
-    image = None
-    if req.image:
+    photos = ([PhotoIn(image=req.image)] if req.image else []) + req.images
+    images, views = [], []
+    for k, p in enumerate(photos):
         try:  # checked before the run starts, so a bad picture is a 400 with the reason
-            image = reference_image.from_data_url(req.image)
+            images.append(reference_image.from_data_url(p.image))
         except reference_image.BadImage as e:
-            raise HTTPException(400, f"reference photo: {e}") from e
+            raise HTTPException(400, f"reference photo{f' {k + 1}' if len(photos) > 1 else ''}: {e}") from e
+        views.append(p.view)
     rd = new_run_dir(settings, req.description or "from photo")
     (rd / "status.json").write_text(json.dumps({"stage": "queued", "message": "starting", "events": []}))
     if req.parent:
@@ -69,7 +108,7 @@ async def generate(req: GenerateRequest):
     async def job():
         try:
             await run(req.description, height_mm=req.height_mm, layer_mm=req.layer_mm, run_dir=rd,
-                      image=image)
+                      images=images, image_views=views, gemini_inputs=req.gemini_inputs, choose=True)
         except NeedsInput:
             pass  # status.json already holds the question
         except Exception:  # noqa: BLE001 - status.json already holds the error
@@ -109,6 +148,39 @@ async def speech(request: Request, base: str | None = None):
                 "reply": "No words came through. Speak closer to the microphone and try again."}
     v = await get_llm(settings).voice(transcript, current)
     return {"transcript": transcript, **v.model_dump()}
+
+
+class ChoiceRequest(BaseModel):
+    views: dict[str, int]  # view -> the index of the drawing to build it from; -1 leaves it out
+
+
+@app.post("/api/runs/{run_id}/choose")
+async def choose_drawings(run_id: str, req: ChoiceRequest):
+    _run_dir(run_id)
+    try:
+        submit_choice(run_id, req.views)
+    except KeyError:
+        raise HTTPException(409, "this run is not waiting for a choice") from None
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from e
+    return {"ok": True}
+
+
+class MoreRequest(BaseModel):
+    view: str
+
+
+@app.post("/api/runs/{run_id}/more")
+async def draw_more(run_id: str, req: MoreRequest):
+    """The picker's "draw another": one more drawing of a view, from its next wording."""
+    _run_dir(run_id)
+    try:
+        request_more(run_id, req.view)
+    except KeyError:
+        raise HTTPException(409, "this run is not waiting for a choice") from None
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from e
+    return {"ok": True}
 
 
 @app.get("/api/runs")
@@ -223,14 +295,45 @@ async def run_calls(run_id: str):
     }
 
 
-@app.get("/api/runs/{run_id}/slices.zip")
-async def slices_zip(run_id: str):
+@app.get("/api/runs/{run_id}/gemini")
+async def gemini_variants(run_id: str):
+    """The run's Gemini variants (variants/*/variant.json), oldest first."""
+    return gemini_route.list_variants(_run_dir(run_id))
+
+
+@app.post("/api/runs/{run_id}/gemini")
+async def gemini_variant(run_id: str, req: GeminiRequest):
+    """Build the run's object the Gemini way from the chosen pictures, next to its F13 solid."""
     d = _run_dir(run_id)
+    res = json.loads((d / "result.json").read_text()) if (d / "result.json").exists() else {}
+    if res.get("status") not in ("ok", "best_effort"):
+        raise HTTPException(409, "this run has no finished F13 solid to compare with")
+    vid = gemini_route.new_variant_id(req.inputs)
+    if (d / "variants" / vid).exists():
+        raise HTTPException(409, "the same variant was started this second; try again")
+    _tasks[f"{run_id}/{vid}"] = asyncio.create_task(gemini_route.run_variant(d, req.inputs, variant_id=vid))
+    return {"id": vid}
+
+
+def _variant_dir(d: Path, variant: str) -> Path:
+    v = (d / "variants" / variant).resolve()
+    if v.parent != (d / "variants").resolve() or not (v / "variant.json").exists():
+        raise HTTPException(404, "no such variant")
+    return v
+
+
+@app.get("/api/runs/{run_id}/slices.zip")
+async def slices_zip(run_id: str, variant: str | None = None):
+    """The run's slices, mesh and spec; with ?variant=<id>, a Gemini variant's instead."""
+    d = _run_dir(run_id)
+    if variant:
+        run_id = f"{run_id}-gemini-{variant}"
+        d = _variant_dir(d, variant)
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
         for f in sorted((d / "slices").glob("*")):
             z.write(f, f"slices/{f.name}")
-        for name in ("mesh.stl", "spec.json", "report.md"):
+        for name in ("mesh.stl", "spec.json", "report.md", "sections.json", "variant.json"):
             if (d / name).exists():
                 z.write(d / name, name)
     buf.seek(0)

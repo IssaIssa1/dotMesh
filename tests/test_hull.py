@@ -46,6 +46,37 @@ def printable(m) -> bool:
     return tm.is_watertight and len(tm.split(only_watertight=False)) == 1
 
 
+def view_of(prompt: str) -> str:
+    """Which view an Espresso prompt asks for, whichever wording (see espresso/prompts.py)."""
+    p = prompt.lower()
+    if "isometric" in p:
+        return "reference"
+    if "top view" in p or "directly above" in p:
+        return "top"
+    if "side" in p or "from the right" in p:
+        return "side"
+    return "front"
+
+
+def fake_services(monkeypatch, svgs: dict[str, str]):
+    """Espresso answers each view with its SVG (any wording); the judge passes everything."""
+    from dotmesh import pipeline
+    from dotmesh.espresso.client import Drawing
+    from dotmesh.llm.gemini import Verdict
+
+    class FakeEspresso:
+        async def draw(self, prompt, **kw):
+            return Drawing(prompt, svgs[view_of(prompt)], None, True, 0.0, "k", "call")
+
+    class FakeJudge:
+        async def judge(self, png, spec, view, **kw):
+            return Verdict(passed=True, view_shown=view, reason="ok")
+
+    monkeypatch.setattr(pipeline.EspressoClient, "shared", classmethod(lambda cls, s: FakeEspresso()))
+    monkeypatch.setattr(pipeline, "get_llm", lambda s: FakeJudge())
+    return pipeline
+
+
 def contains(m, x, y, z, r=0.3) -> bool:
     return (m.slice(z) ^ CrossSection.square((2 * r, 2 * r)).translate((x - r, y - r))).area() > 0
 
@@ -76,7 +107,7 @@ def test_mug_hollow_volume_and_topology(tmp_path):
     spec = mug_spec(type="hollow", wall_mm=4, open_top=True)
     hb = hull.build(mug_masks(), spec)
     m = hb.solid.manifold
-    assert hb.W == pytest.approx(110, abs=0.2) and hb.D == pytest.approx(80, abs=0.2) and hb.flipped is None
+    assert hb.W == pytest.approx(110, abs=0.2) and hb.D == pytest.approx(80, abs=0.2) and not hb.flipped
     R, H, w = 40.0, 100.0, 4.0
     handle = (30 * 60 - 22 * 44) * 12
     outer = math.pi * R ** 2 * H + handle
@@ -101,7 +132,7 @@ def test_wrongly_facing_view_is_mirrored_back():
     ref = hull.build(masks, mug_spec())
     masks["front"] = mug_masks(handle_right=False)["front"]  # handle drawn on the left
     hb = hull.build(masks, mug_spec())
-    assert hb.flipped == "front"
+    assert hb.flipped == ["front"]
     assert hb.gates["G9_reprojection"]["pass"]
     assert abs(hb.solid.manifold.volume() - ref.solid.manifold.volume()) / ref.solid.manifold.volume() < 0.005
 
@@ -213,6 +244,111 @@ def test_svg_mug_stands_flat_and_keeps_handle(rim):
     assert hb.gates["G9_reprojection"]["pass"], hb.gates
 
 
+def post_and_block(flip: tuple[str, ...] = ()):
+    """A free object: a tall post at the back left (x -30..-10, y 5..20, z 0..100) fused with
+    a low block at the front right (x -15..30, y -20..8, z 0..40). No symmetry anywhere."""
+    X, Z = grid(-30, 30, 0, 100)
+    front = ((X >= -30) & (X <= -10)) | ((X >= -15) & (Z <= 40))
+    Y, Z = grid(-20, 20, 0, 100)
+    side = ((Y >= 5) & (Y <= 20)) | ((Y <= 8) & (Z <= 40))
+    X, Y = grid(-30, 30, -20, 20)
+    top = ((X <= -10) & (Y >= 5)) | ((X >= -15) & (Y <= 8))
+    masks = {"front": front, "side": side, "top": top}
+    return {v: (m[:, ::-1] if v in flip else m) for v, m in masks.items()}
+
+
+FREE_EXACT = (20 * 15 + 45 * 28 - 5 * 3) * 40 + 20 * 15 * 60  # footprint x 40 + post above
+
+
+def free_spec(**interior):
+    return ShapeSpec(object_phrase="a sculpture", symmetry="free",
+                     bbox_mm={"W": 60, "D": 40, "H": 100}, layer_height_mm=1.0,
+                     interior=interior or {"type": "solid"})
+
+
+def test_free_object_is_taken_as_drawn():
+    hb = hull.build(post_and_block(), free_spec())
+    m = hb.solid.manifold
+    assert hb.axis is None and not hb.mirror_iou and not hb.flipped  # nothing symmetrised
+    assert m.volume() == pytest.approx(FREE_EXACT, rel=0.01)
+    assert contains(m, -20, 12, 90) and not contains(m, 20, -10, 90)  # post back left only
+    assert len(m.decompose()) == 1 and printable(m)
+    assert all(g["pass"] for g in hb.gates.values()), hb.gates
+
+
+def cross_with_post(flip: tuple[str, ...] = ()):
+    """A low cross (bars 10 mm wide, 40 high) with a column joining it to a tall post in the
+    back left corner (x -30..-20, y 10..20, up to 100). The other three corners are empty in
+    the top view, so a front or side view drawn the wrong way round cannot be explained by
+    another object: silhouettes alone settle it. (In the post-and-block object they cannot:
+    mirrored front and mirrored side describe two different objects of equal volume.)"""
+    X, Z = grid(-30, 30, 0, 100)
+    front = (Z <= 40) | (X <= -20)
+    Y, Z = grid(-20, 20, 0, 100)
+    side = (Z <= 40) | (Y >= 10)
+    X, Y = grid(-30, 30, -20, 20)
+    top = (np.abs(Y) <= 5) | (np.abs(X) <= 5) | ((X <= -20) & (Y >= -5))
+    masks = {"front": front, "side": side, "top": top}
+    return {v: (m[:, ::-1] if v in flip else m) for v, m in masks.items()}
+
+
+def blob(seed: int, size: float = 60.0) -> np.ndarray:
+    """An irregular outline (a random radius in angle) with a flat foot, like a drawn view."""
+    rng = np.random.default_rng(seed)
+    X, Z = grid(-size / 2, size / 2, 0, size)
+    a, r = np.arctan2(Z - size / 2, X), np.hypot(X, Z - size / 2)
+    R = 0.42 * size + sum(rng.uniform(-3, 3) * np.cos(k * a + rng.uniform(0, 6.3)) for k in range(2, 9))
+    foot = Z <= 0.05 * size
+    return (r <= R) | (foot & (np.abs(X) <= size / 3))
+
+
+# Seed 8 still touches itself along an edge, whatever the shift: a zero-area needle where
+# its two parts meet. The pipeline says so in the notes (and G8 flags the mesh).
+STILL_TOUCHING = {8}
+
+
+@pytest.mark.parametrize("seed", range(12))
+def test_identical_views_still_make_a_printable_solid(seed):
+    """Live engine (2026-11-28): Espresso drew the front again for the side, so two masks
+    were identical, and views shared a pixel grid. Creases at exactly the same places in two
+    prisms made the solid pinch along lines: valid to manifold3d, but not watertight (2
+    bodies) once a slicer merges vertices by position. 8 of these 12 failed that way before
+    the sub-pixel shift; one still does, and must say so."""
+    spec = ShapeSpec(object_phrase="a rock", symmetry="free", bbox_mm={"W": 60, "D": 60, "H": 60},
+                     layer_height_mm=1.0)
+    front = blob(seed)
+    hb = hull.build({"front": front, "side": front.copy(), "top": blob(seed + 100)}, spec)
+    m = hb.solid.manifold
+    # random views may carve the solid into separate parts, which is right; what must hold
+    # is that a slicer sees exactly the parts manifold3d built, each closed
+    tm = export.to_trimesh(m)
+    clean = tm.is_watertight and len(tm.split(only_watertight=False)) == len(m.decompose())
+    noted = any("slicer may need to repair" in n for n in hb.solid.notes)
+    assert (clean, noted) == ((False, True) if seed in STILL_TOUCHING else (True, False))
+    assert m.bounding_box()[2] == pytest.approx(0, abs=0.05)  # still standing on Z = 0
+
+
+@pytest.mark.parametrize("flip", [("side",), ("front",), ("front", "side")])
+def test_free_object_view_facing_the_wrong_way_is_mirrored_back(flip):
+    exact = (600 + 400 - 100 + 150) * 40 + 10 * 10 * 60
+    hb = hull.build(cross_with_post(flip), free_spec())
+    assert sorted(hb.flipped) == sorted(flip)
+    assert hb.solid.manifold.volume() == pytest.approx(exact, rel=0.01)
+
+
+def test_free_object_can_be_hollow():
+    """Open at the top. The cavity comes apart: a column up the post, open at its top, and a
+    pocket in the block that would be sealed. The open one is kept; the block stays solid
+    instead of hiding a void (a second shell)."""
+    hb = hull.build(post_and_block(), free_spec(type="hollow", wall_mm=3, open_top=True))
+    m = hb.solid.manifold
+    assert any("open to the outside" in n for n in hb.solid.notes), hb.solid.notes
+    assert len(m.decompose()) == 1 and printable(m)
+    assert not contains(m, -20, 12, 99.5) and contains(m, -20, 12, 1)  # post open at the top
+    assert contains(m, 5, -5, 20)                                        # block solid
+    assert m.volume() == pytest.approx(FREE_EXACT - 14 * 9 * 97, rel=0.02)
+
+
 @pytest.mark.parametrize("axis, appendage, expected", [
     (None, None, "x"), (None, "handle", "y"), ("x", "handle", "y"), ("y", None, "y")])
 def test_mirror_axis_defaults(axis, appendage, expected):
@@ -227,32 +363,16 @@ def test_pipeline_builds_a_mirror_object_offline(tmp_path, monkeypatch):
     import asyncio
     import json
 
-    from dotmesh import pipeline
-    from dotmesh.espresso.client import Drawing
-    from dotmesh.llm.gemini import Verdict
-
     body = ("body", "M300 150 H600 V520 A150 30 0 0 1 300 520 Z")
-    rim = ("opening", "M300 150 A150 30 0 0 1 600 150 A150 30 0 0 1 300 150 Z")
+    rim = ("opening", "M300 150 A150 30 0 1 1 600 150 A150 30 0 1 1 300 150 Z")
     handle = ("handle", "M600 250 H760 V450 H600 V420 H730 V280 H600 Z")
-    svgs = {
-        "front elevation": espresso_svg(body, rim, handle),
-        "side elevation": espresso_svg(body, rim),
-        "top view": espresso_svg(("body", "M300 344 A150 150 0 1 1 600 344 A150 150 0 1 1 300 344 Z"),
-                                 ("handle", "M590 329 H760 V359 H590 Z")),
-        "isometric": espresso_svg(body),
-    }
-
-    class FakeEspresso:
-        async def draw(self, prompt, **kw):
-            svg = next(v for k, v in svgs.items() if k in prompt)
-            return Drawing(prompt, svg, None, True, 0.0, "k", "call")
-
-    class FakeJudge:
-        async def judge(self, png, spec, view, **kw):
-            return Verdict(passed=True, view_shown=view, reason="ok")
-
-    monkeypatch.setattr(pipeline.EspressoClient, "shared", classmethod(lambda cls, s: FakeEspresso()))
-    monkeypatch.setattr(pipeline, "get_llm", lambda s: FakeJudge())
+    pipeline = fake_services(monkeypatch, {
+        "front": espresso_svg(body, rim, handle),
+        "side": espresso_svg(body, rim),
+        "top": espresso_svg(("body", "M300 344 A150 150 0 1 1 600 344 A150 150 0 1 1 300 344 Z"),
+                            ("handle", "M590 329 H760 V359 H590 Z")),
+        "reference": espresso_svg(body),
+    })
     spec = mug_spec(type="hollow", wall_mm=4, open_top=True)
     spec.bbox_mm.W, spec.bbox_mm.D, spec.bbox_mm.H = 120, 80, 95
     res = asyncio.run(pipeline.run("a mug", spec=spec, run_dir=tmp_path))
@@ -267,3 +387,165 @@ def test_pipeline_builds_a_mirror_object_offline(tmp_path, monkeypatch):
     assert (tmp_path / "masks" / "hull_top.png").exists()
     assert "## Volume" in (tmp_path / "report.md").read_text()
     assert json.loads((tmp_path / "result.json").read_text())["reference"] == "views/reference.svg"
+
+
+def test_pipeline_builds_a_free_object_offline(tmp_path, monkeypatch):
+    """The post-and-block object drawn as Espresso-style SVGs (5 px per mm)."""
+    import asyncio
+
+    pipeline = fake_services(monkeypatch, {  # x_px = 512 + 5x; front/side y_px = 600 - 5z; top y_px = 344 - 5y
+        "front": espresso_svg(("post", "M362 100 H462 V600 H362 Z"), ("block", "M437 400 H662 V600 H437 Z")),
+        "side": espresso_svg(("post", "M537 100 H612 V600 H537 Z"), ("block", "M412 400 H552 V600 H412 Z")),
+        "top": espresso_svg(("post", "M362 244 H462 V319 H362 Z"), ("block", "M437 304 H662 V444 H437 Z")),
+        "reference": espresso_svg(("post", "M362 100 H462 V600 H362 Z")),
+    })
+    res = asyncio.run(pipeline.run("a sculpture", spec=free_spec(), run_dir=tmp_path))
+
+    assert res["status"] == "ok", res["best_effort"]
+    assert set(res["views"]) == {"front", "side", "top"}
+    assert not any("G5_mirror" in v["gates"] for v in res["views"].values())
+    assert res["volume"]["mirror_axis"] is None and res["volume"]["flipped_views"] == []
+    assert res["mesh"]["watertight"] and res["mesh"]["bodies"] == 1
+    assert res["mesh"]["volume_mm3"] == pytest.approx(FREE_EXACT, rel=0.02)
+    assert "no mirror plane" in (tmp_path / "report.md").read_text()
+
+
+def mouse_masks():
+    """A long low dome: side a half ellipse (D 100, H 30), top an ellipse (W 50, D 100)."""
+    Y, Z = grid(-50, 50, 0, 30)
+    X, Yt = grid(-25, 25, -50, 50)
+    return {"side": (Y / 50) ** 2 + (Z / 30) ** 2 <= 1, "top": (X / 25) ** 2 + (Yt / 50) ** 2 <= 1}
+
+
+@pytest.mark.parametrize("symmetry", ["mirror", "free"])
+def test_hull_without_a_front_view(symmetry):
+    """Live mouse (2026-11-28): every front Espresso drew was the side profile or the top,
+    and the side profile used as the front made the mouse as wide as it is long. Without a
+    front, W comes from the top view; a mirror object is rounded across, a free one is not
+    carved from the front at all."""
+    spec = ShapeSpec(object_phrase="a computer mouse", symmetry=symmetry, mirror_axis="x" if symmetry == "mirror" else None,
+                     bbox_mm={"W": 70, "D": 70, "H": 30}, layer_height_mm=1.0)
+    hb = hull.build(mouse_masks(), spec)
+    m = hb.solid.manifold
+    assert hb.W == pytest.approx(50, abs=0.3) and hb.D == pytest.approx(100, abs=0.3)
+    assert set(hb.gates) == {"G9_reprojection"} and hb.gates["G9_reprojection"]["pass"]
+    assert "front" not in hb.gates["G9_reprojection"]
+    assert any("front view not drawn" in n for n in hb.solid.notes)
+    assert len(m.decompose()) == 1 and printable(m)
+    assert contains(m, 0, 0, 29) and contains(m, 23, 0, 3)
+    assert contains(m, 23, 0, 25) == (symmetry == "free")  # the shoulder: rounded or square
+    if symmetry == "free":  # exactly the hull of the side and the top
+        X, Y, Z = np.meshgrid(*(np.linspace(a, b, n) for a, b, n in ((-25, 25, 201), (-50, 50, 401), (0, 30, 121))),
+                              indexing="ij")
+        inside = ((X / 25) ** 2 + (Y / 50) ** 2 <= 1) & ((Y / 50) ** 2 + (Z / 30) ** 2 <= 1)
+        assert m.volume() == pytest.approx(inside.mean() * 50 * 100 * 30, rel=0.02)
+
+
+def test_pipeline_leaves_out_a_front_that_shows_the_side(tmp_path, monkeypatch):
+    """Espresso draws the side profile for every front wording. They are within 2.5x of the
+    planned proportions, so the visual check sees each one, says "side", and the front is
+    stood in for instead of setting W to the length."""
+    import asyncio
+
+    profile = espresso_svg(("body", "M262 500 A250 150 0 0 1 762 500 Z"))  # 500 x 150 px
+    pipeline = fake_services(monkeypatch, {
+        "front": profile, "side": profile,
+        "top": espresso_svg(("body", "M412 344 A100 200 0 1 1 612 344 A100 200 0 1 1 412 344 Z")),
+        "reference": profile,
+    })
+    from dotmesh.llm.gemini import Verdict
+
+    asked = []
+
+    class Judge:
+        async def judge(self, png, spec, view, **kw):
+            asked.append(view)
+            shown = "side" if view == "front" else view
+            return Verdict(passed=shown == view, view_shown=shown, reason="ok")
+
+    monkeypatch.setattr(pipeline, "get_llm", lambda s: Judge())
+    spec = ShapeSpec(object_phrase="a computer mouse", symmetry="mirror", mirror_axis="x",
+                     bbox_mm={"W": 50, "D": 100, "H": 30}, layer_height_mm=1.0)
+    res = asyncio.run(pipeline.run("a mouse", spec=spec, run_dir=tmp_path))
+
+    assert res["status"] == "best_effort"
+    assert set(res["views"]) == {"side", "top"}
+    assert asked.count("front") == 2  # each of the two front wordings checked once
+    assert all(c["gates"]["G5_visual"]["view_shown"] == "side" for c in res["candidates"]["front"])
+    assert any(n.startswith("front view: no usable drawing (the drawings show: side, side)") for n in res["best_effort"])
+    assert res["stood_in"] == ["front"]
+    assert res["spec"]["bbox_mm"]["W"] == pytest.approx(50, abs=1)
+    assert res["spec"]["bbox_mm"]["D"] == pytest.approx(100, abs=1)
+    assert res["mesh"]["watertight"] and res["mesh"]["bodies"] == 1
+    assert (tmp_path / "masks" / "hull_front.png").exists()
+
+
+
+# ---------------------------------------------------------------- sizes and missing views
+
+def box_masks(W=60, D=40, H=30, top_aspect=None):
+    """A W x D x H box drawn in three views; top_aspect overrides the top's proportions."""
+    tw = W if top_aspect is None else D * top_aspect
+    return {"front": np.ones((H * PX, W * PX), bool), "side": np.ones((H * PX, D * PX), bool),
+            "top": np.ones((D * PX, int(round(tw * PX))), bool)}
+
+
+def box_spec(**kw):
+    return ShapeSpec(**{"object_phrase": "a wooden box", "symmetry": "free",
+                        "bbox_mm": {"W": 60, "D": 40, "H": 30}, "layer_height_mm": 1.0, **kw})
+
+
+def test_size_fit_spreads_a_disagreement_and_a_missing_view_is_stood_in_for():
+    """Before, W came from the front, D from the side, and the top took all of the
+    disagreement (the mouse's top view was squashed 3x). Now each view takes a cube root."""
+    m = box_masks(top_aspect=1.5 * 1.1)  # the top drawn 10 % too wide
+    w_h, d_h, fit = hull.size_fit(m["front"], m["side"], m["top"])
+    s = 1.1 ** (1 / 3)
+    assert fit == pytest.approx(1 / 1.1, rel=1e-3) and (w_h, d_h) == pytest.approx((2.0 * s, 4 / 3 / s), rel=1e-3)
+    del m["top"]  # a view Espresso could not draw: the other two make the solid
+    hb = hull.build(m, box_spec())
+    assert (hb.W, hb.D) == pytest.approx((60, 40), abs=0.2) and any("top view not drawn" in n for n in hb.solid.notes)
+
+
+def test_cross_view_check_catches_the_same_picture_and_a_size_mismatch():
+    """Live stool: the side was the front drawn again. Live mouse: front 0.91, side 2.79,
+    top 1.0, 3x apart; the front is furthest from the plan."""
+    m = box_masks(W=40, D=40)
+    m["front"][:150, :100] = False
+    assert hull.check_views(m, box_spec(bbox_mm={"W": 40, "D": 40, "H": 30}))["pass"]
+    m["side"] = m["front"].copy()
+    c = hull.check_views(m, box_spec(bbox_mm={"W": 40, "D": 25, "H": 30}))
+    assert not c["pass"] and c["suspect"] == "side"
+    mouse = {"front": np.ones((300, 274), bool), "side": np.ones((300, 837), bool), "top": np.ones((600, 602), bool)}
+    c = hull.check_views(mouse, box_spec(bbox_mm={"W": 60, "D": 110, "H": 25}))
+    assert not c["pass"] and c["suspect"] == "front"
+
+def watering_can_masks():
+    """Body radius 40, height 100 at x = 0; a slanted spout out to x = 110 on +X and a C
+    handle out to x = -80 on -X; in the top view both are thin bars along y = 0."""
+    R, H = 40.0, 100.0
+    X, Z = grid(-80, 110, 0, H)
+    front = (np.abs(X) <= R) | ((X > R) & (np.abs((Z - 20) - (X - R)) <= 7))
+    front |= (X < -R) & (X >= -80) & (Z >= 40) & (Z <= 90) & ~((X > -72) & (Z > 48) & (Z < 82))
+    Xt, Yt = grid(-80, 110, -40, 40)
+    top = (Xt ** 2 + Yt ** 2 <= R * R) | ((Xt > 30) & (np.abs(Yt) <= 5)) | ((Xt < -30) & (Xt >= -80) & (np.abs(Yt) <= 4))
+    return {"front": front, "top": top}
+
+
+def test_two_appendages_on_opposite_sides():
+    """A watering can: spout on +X, handle on -X. Each overlaps the other's reflection, so
+    the plain body-and-reflection left a ghost that made the derived side 160 mm wide
+    instead of 80; only the body's thick core now decides."""
+    spec = ShapeSpec(object_phrase="a watering can", symmetry="mirror", appendage="spout",
+                     second_appendage="handle", bbox_mm={"W": 190, "D": 80, "H": 100}, layer_height_mm=1.0)
+    assert spec.views == ["front", "top"] and spec.mirror_axis == "y"
+    hb = hull.build(watering_can_masks(), spec)
+    m = hb.solid.manifold
+    side_w = hb.masks["side"].shape[1] / hb.masks["side"].shape[0] * 100
+    assert side_w == pytest.approx(80, abs=1)
+    assert hb.W == pytest.approx(190, abs=0.3) and hb.D == pytest.approx(80, rel=0.025)
+    cx = -15  # the body's axis: the solid is centred on its bounding box (-80..110)
+    assert contains(m, cx + 60, 0, 40) and contains(m, cx + 100, 0, 80)   # the spout
+    assert contains(m, cx - 76, 0, 65) and not contains(m, cx - 60, 0, 65)  # the handle and its loop
+    assert m.genus() == 1 and printable(m) and hb.gates["G9_reprojection"]["pass"]
+
