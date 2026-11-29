@@ -26,7 +26,8 @@
   .app { display: grid; grid-template-columns: 320px 1fr 320px; grid-template-rows: auto 1fr; height: 100vh; }
   header { grid-column: 1 / -1; display: flex; align-items: baseline; gap: 18px; padding: 12px 20px;
     border-bottom: 1px solid var(--rule); background: var(--sheet); }
-  header h1 { margin: 0; font-size: 21px; font-weight: 800; font-stretch: 125%; letter-spacing: -.01em; }
+  header h1 { margin: 0; align-self: center; }
+  header h1 img { height: 26px; width: auto; display: block; }
   header > span { color: var(--graphite); }
   aside { overflow: auto; padding: 18px; min-width: 0; }
   aside.left { border-right: 1px solid var(--rule); }
@@ -317,7 +318,7 @@
 </head>
 <body>
 <div class="app">
-  <header><h1>dotMesh</h1><span>Describe an object. Espresso draws it. It becomes a solid you can print or cut into layers.</span>
+  <header><h1><img src="/static/logo.png" alt="dotMesh"></h1><span>Describe an object. Espresso draws it. It becomes a solid you can print or cut into layers.</span>
     <label class="devtoggle"><input type="checkbox" id="devmode"> Dev mode: F13 calls</label></header>
 
   <aside class="left">
