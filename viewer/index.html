@@ -34,20 +34,22 @@
   aside.right { border-left: 1px solid var(--rule); }
   h2 { font-size: 14px; font-weight: 650; margin: 22px 0 8px; }
   h2:first-child { margin-top: 0; }
+  aside > h2:not(:first-child), #meta > details { margin-top: 18px; padding-top: 14px; border-top: 1px solid var(--rule); }
 
   textarea, input { width: 100%; background: var(--field); color: var(--ink); border: 1px solid var(--rule);
     border-radius: var(--r-sm); padding: 9px 10px; font: inherit; }
   textarea { resize: vertical; min-height: 72px; }
   textarea::placeholder, input::placeholder { color: #8a958f; }
   textarea:focus-visible, input:focus-visible { outline-offset: 0; border-color: var(--mat); }
-  .photo { display: flex; align-items: center; gap: 10px; margin-top: 8px; padding: 8px 10px; cursor: pointer;
-    border: 1px dashed var(--graphite); border-radius: var(--r-sm); font-size: 12px; color: var(--graphite); }
+  .tools { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 10px; }
+  .photo { display: flex; align-items: center; justify-content: center; gap: 8px; padding: 0 10px; height: 38px; cursor: pointer;
+    border: 1px dashed var(--graphite); border-radius: var(--r-sm); font-weight: 500; color: var(--ink); white-space: nowrap; }
+  .note { font-size: 11.5px; color: var(--graphite); margin-top: 6px; line-height: 1.4; }
   .photo:hover, .photo.drag { border-color: var(--mat); border-style: solid; background: var(--field); color: var(--ink); }
   .photo:focus-within { outline: 2px solid var(--mat); outline-offset: 2px; }
   .photo b { color: var(--ink); font-weight: 600; }
   .photo input { position: absolute; opacity: 0; width: 1px; height: 1px; }
   .photo img { width: 56px; height: 56px; object-fit: contain; background: #fff; border-radius: var(--r-sm); flex: none; }
-  .photo span { flex: 1; }
   .photo button { padding: 3px 9px; font-size: 12px; }
   .photos { display: flex; flex-direction: column; gap: 6px; margin-top: 6px; }
   .photos:empty { display: none; }
@@ -68,8 +70,8 @@
   button.ghost { background: transparent; color: var(--ink); border: 1px solid var(--rule); font-weight: 500; }
   button.ghost:hover { border-color: var(--graphite); }
   button.ghost.on { background: var(--mat); border-color: var(--mat); color: var(--field); }
-  #go { width: 100%; margin-top: 12px; padding: 11px 14px; font-size: 15px; font-stretch: 112%; }
-  .chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
+  #go { width: 100%; margin-top: 14px; padding: 11px 14px; font-size: 15px; font-stretch: 112%; }
+  .chips { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 8px; }
   .chip { font-size: 12px; font-weight: 400; padding: 3px 9px; border-radius: 99px; border: 1px solid var(--rule);
     background: transparent; color: var(--graphite); }
   .chip:hover { background: var(--field); color: var(--ink); border-color: var(--graphite); }
@@ -80,12 +82,12 @@
   #log li.err { color: var(--bad); border-left-color: var(--bad); }
   #log li.q { color: var(--warn); border-left-color: var(--warn); }
 
-  .runs { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
-  .run { background: var(--field); border: 1px solid var(--rule); border-radius: var(--r-sm); padding: 5px; cursor: pointer; }
+  .runs { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; }
+  .run { background: var(--field); border: 1px solid var(--rule); border-radius: var(--r-sm); padding: 4px; cursor: pointer; }
   .run:hover { border-color: var(--graphite); }
   .run.sel { border-color: var(--mat); box-shadow: inset 0 0 0 1px var(--mat); }
   .run img { width: 100%; aspect-ratio: 4/3; object-fit: contain; background: #fff; border-radius: 2px; display: block; }
-  .run div { font-size: 12px; color: var(--graphite); margin-top: 4px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .run div { font-size: 11px; line-height: 1.3; color: var(--graphite); margin-top: 3px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .run.sel div { color: var(--ink); }
 
   /* the cutting mat */
@@ -107,10 +109,20 @@
   .hud input[type=range] { width: 90px; accent-color: var(--mat); padding: 0; border: 0; background: none; }
   .hud .grow { flex: 1; min-width: 80px; }
 
-  .pics { display: grid; gap: 10px; }
+  .pics { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+  .pics > :not(figure) { grid-column: 1 / -1; }
+  .pics > figure:not(.pick) { cursor: zoom-in; }
+  .pics > figure:not(.pick):hover { border-color: var(--graphite); }
+  .pics > figure img { aspect-ratio: 1; object-fit: contain; }
   .pics figure { margin: 0; background: #fff; border: 1px solid var(--rule); border-radius: var(--r-sm); overflow: hidden; }
   .pics img { width: 100%; display: block; }
-  .pics figcaption { background: var(--field); color: var(--graphite); font-size: 12px; padding: 5px 8px; border-top: 1px solid var(--rule); }
+  .pics figcaption { background: var(--field); color: var(--graphite); font-size: 11px; line-height: 1.3; padding: 4px 6px; border-top: 1px solid var(--rule);
+    display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+  #zoom { position: fixed; inset: 0; z-index: 50; background: rgba(23,36,31,.72); display: grid; place-items: center; padding: 40px; cursor: zoom-out; }
+  #zoom[hidden] { display: none; }
+  #zoom figure { margin: 0; max-width: min(900px, 90vw); background: #fff; border-radius: var(--r-md); overflow: hidden; box-shadow: 0 20px 60px rgba(0,0,0,.35); }
+  #zoom img { display: block; max-width: 100%; max-height: 78vh; margin: 0 auto; }
+  #zoom figcaption { background: var(--field); color: var(--ink); font-size: 13px; padding: 8px 12px; border-top: 1px solid var(--rule); }
   .pics figure.pick { cursor: pointer; outline: 2px solid transparent; outline-offset: -2px; }
   .pics figure.pick.on { outline-color: var(--mat); }
   .pics figure.pick:hover { outline-color: var(--graphite); }
@@ -147,10 +159,11 @@
   .talk.rec { border-color: var(--cut); }
   .talk.rec .dot { background: var(--cut); border-color: var(--cut); }
   .talk.busy { cursor: progress; }
-  #talkDescribe { width: 100%; margin-top: 8px; }
+  #talkDescribe { height: 38px; padding: 0 10px; }
   .title .lineage { display: block; margin-top: 3px; color: var(--field); }
   @media (prefers-reduced-motion: reduce) { .talk::before { transition: none; } }
-  .notes { font-size: 12.5px; color: var(--graphite); padding-left: 16px; margin: 6px 0 0; }
+  .notes { font-size: 12px; color: var(--graphite); padding-left: 16px; margin: 8px 0 0; }
+  .notes li + li { margin-top: 4px; }
 
   /* dev mode */
   .devtoggle { margin-left: auto; display: flex; align-items: center; gap: 8px; font-size: 12.5px; color: var(--graphite); cursor: pointer; user-select: none; }
@@ -199,6 +212,13 @@
   .run .st.running { color: var(--warn); }
 
   /* Gemini route + compare */
+  .adv { margin-top: 16px; border-top: 1px solid var(--rule); padding-top: 12px; }
+  .adv summary { cursor: pointer; font-size: 13px; font-weight: 600; color: var(--graphite); list-style: none; display: flex; align-items: center; gap: 6px; }
+  .adv summary::-webkit-details-marker { display: none; }
+  .adv summary::before { content: "▸"; font-size: 11px; transition: transform .15s; }
+  .adv[open] summary::before { transform: rotate(90deg); }
+  .adv summary:hover { color: var(--ink); }
+  .adv[open] summary { margin-bottom: 8px; }
   .gem { display: grid; grid-template-columns: 1fr 1fr; gap: 4px 8px; font-size: 12.5px; }
   .gem label, .gemauto { display: flex; align-items: center; gap: 6px; color: var(--ink); cursor: pointer; }
   .gem input, .gemauto input { width: auto; accent-color: var(--mat); margin: 0; }
@@ -206,6 +226,19 @@
   .gemrow { display: flex; align-items: center; gap: 8px; margin-top: 6px; }
   .gemrow .gemauto { flex: 1; font-size: 12.5px; }
   .gemrow button { padding: 6px 10px; font-size: 12px; }
+  .route { border: 1px solid var(--rule); border-radius: var(--r-sm); padding: 7px 9px; background: var(--field); }
+  .route + .route { margin-top: 6px; }
+  .route.pick { cursor: pointer; }
+  .route.pick:hover { border-color: var(--graphite); }
+  .route.on { border-color: var(--mat); box-shadow: inset 0 0 0 1px var(--mat); }
+  .route .rh { display: flex; align-items: baseline; gap: 6px; font-size: 13px; }
+  .route .rh b { font-weight: 600; }
+  .route .sw { display: inline-block; width: 9px; height: 9px; border-radius: 2px; flex: none; align-self: center; }
+  .route .src { color: var(--graphite); font-size: 11.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .route .rs { font-size: 11.5px; color: var(--graphite); margin-top: 3px; font-variant-numeric: tabular-nums; }
+  .route .rs b { color: var(--ink); font-weight: 500; }
+  .route .err { color: var(--bad); }
+  .route .wait { color: var(--warn); }
   table.cmp { width: 100%; border-collapse: collapse; font-size: 11.5px; }
   table.cmp th { text-align: left; color: var(--graphite); font-weight: 500; padding: 3px 4px; border-bottom: 1px solid var(--rule); }
   table.cmp td { padding: 5px 4px; border-bottom: 1px solid var(--rule); vertical-align: top; }
@@ -224,7 +257,7 @@
     border-radius: var(--r-md); padding: 4px 8px; white-space: nowrap; }
   .cmplabel span { display: block; color: var(--graphite); font-size: 11px; }
   /* view editor: the view cube, the drawings, their parts */
-  #editBtn { width: 100%; margin-top: 8px; }
+  #editBtn { width: 100%; margin-top: 8px; padding: 7px 12px; font-size: 13px; }
   /* the editor came from the dark theme: its colour names, mapped onto the cutting mat's */
   #editor { --bg: var(--sheet); --panel: var(--field); --line: var(--rule); --text: var(--ink);
     --dim: var(--graphite); --accent: var(--cut);
@@ -324,32 +357,37 @@
   <aside class="left">
     <h2>Make something</h2>
     <textarea id="desc" placeholder="a ceramic vase with a narrow neck" aria-label="Describe an object"></textarea>
-    <button type="button" class="ghost talk" id="talkDescribe" data-label="Describe it out loud"><span class="dot"></span><span class="lbl">Describe it out loud</span></button>
-    <label class="photo" id="photoBox" title="Drop, paste or pick photos of your own object">
-      <input id="photo" type="file" multiple accept="image/png,image/jpeg,image/webp,image/heic,image/heif,.heic,.heif,image/*">
-      <span id="photoHint"><b>+ Reference photos</b> (optional): your own object on a plain background, shot straight on: up to three, one per side (front, side, top)</span>
-    </label>
+    <div class="chips" id="ideas" aria-label="Ideas to try"></div>
+    <div class="tools">
+      <button type="button" class="ghost talk" id="talkDescribe" data-label="Speak"><span class="dot"></span><span class="lbl">Speak</span></button>
+      <label class="photo" id="photoBox" title="Drop, paste or pick photos of your own object">
+        <input id="photo" type="file" multiple accept="image/png,image/jpeg,image/webp,image/heic,image/heif,.heic,.heif,image/*">
+        <span id="photoHint">+ Photos</span>
+      </label>
+    </div>
+    <div class="note" id="photoNote">Optional photos of your own object: plain background, shot straight on, up to three (front, side, top).</div>
     <div class="photos" id="photoList"></div>
     <div class="row">
       <label>Height (mm)<input id="height" type="number" min="1" placeholder="auto"></label>
       <label>Layer (mm)<input id="layerh" type="number" min="0.1" step="0.1" placeholder="auto"></label>
     </div>
     <button id="go">Generate</button>
-    <div class="chips" id="ideas" aria-label="Ideas to try"></div>
-    <h2>Gemini route</h2>
-    <div class="gem" id="gemInputs">
-      <label><input type="checkbox" value="photo"> your photo</label>
-      <label><input type="checkbox" value="front"> F13 front</label>
-      <label><input type="checkbox" value="side"> F13 side</label>
-      <label><input type="checkbox" value="top"> F13 top</label>
-      <label><input type="checkbox" value="labelled"> F13 labelled</label>
-    </div>
-    <div class="gemhint">Gemini gets only the ticked pictures and returns the object as cross-sections, built
-      next to the F13 solid. Nothing ticked: from words alone.</div>
-    <div class="gemrow">
-      <label class="gemauto"><input type="checkbox" id="gemAuto"> Also run on Generate</label>
-      <button class="ghost" id="gemRun" disabled title="Same F13 drawings, these pictures: a new variant of the open object">Run on this object</button>
-    </div>
+    <details class="adv">
+      <summary>Gemini route</summary>
+      <div class="gem" id="gemInputs">
+        <label><input type="checkbox" value="photo"> your photo</label>
+        <label><input type="checkbox" value="front"> F13 front</label>
+        <label><input type="checkbox" value="side"> F13 side</label>
+        <label><input type="checkbox" value="top"> F13 top</label>
+        <label><input type="checkbox" value="labelled"> F13 labelled</label>
+      </div>
+      <div class="gemhint">Gemini gets only the ticked pictures and returns the object as cross-sections, built
+        next to the F13 solid. Nothing ticked: from words alone.</div>
+      <div class="gemrow">
+        <label class="gemauto"><input type="checkbox" id="gemAuto"> Also run on Generate</label>
+        <button class="ghost" id="gemRun" disabled title="Same F13 drawings, these pictures: a new variant of the open object">Run on this object</button>
+      </div>
+    </details>
     <h2>Progress</h2>
     <ul id="log"><li>Waiting for an idea.</li></ul>
     <h2>Recent</h2>
@@ -400,17 +438,18 @@
         title="Say a change, like “make the neck thinner” or “twice as tall”"><span class="dot"></span><span class="lbl">Change by voice</span></button>
     </div>
   </main>
+  <div id="zoom" hidden><figure><img alt=""><figcaption></figcaption></figure></div>
 
   <aside class="right">
-    <h2>Compare routes</h2>
-    <div id="cmp"><div class="gemhint">Pick an object.</div></div>
-    <h2>Espresso drew</h2>
-    <div class="pics" id="pics"></div>
-    <button class="ghost" id="editBtn" hidden>Edit views and parts</button>
     <h2>Layer</h2>
     <div id="layer"><div id="layersvg"></div><div id="layerinfo">Hover the stack or drag Build.</div></div>
     <h2>Download</h2>
     <div class="dl" id="dl"></div>
+    <h2>Espresso drew</h2>
+    <div class="pics" id="pics"></div>
+    <button class="ghost" id="editBtn" hidden>Edit views and parts</button>
+    <h2>Compare routes</h2>
+    <div id="cmp"><div class="gemhint">Pick an object.</div></div>
     <div id="meta"></div>
   </aside>
 </div>
