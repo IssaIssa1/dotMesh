@@ -220,14 +220,24 @@ def run_with_photo(tmp_path, monkeypatch, photo_svg):
             judged.append(from_image)
             return Verdict(passed=True, view_shown=view, reason="ok")
 
+    class FakeViews:  # the image model: hands the photo back as the "generated" view
+        def __init__(self, settings):
+            pass
+
+        async def generate(self, image, spec, view, out_dir=None):
+            out_dir.mkdir(parents=True, exist_ok=True)
+            (out_dir / f"{view}.jpg").write_bytes(image.data)
+            return image
+
     monkeypatch.setattr(pipeline.EspressoClient, "shared", classmethod(lambda cls, s: FakeEspresso()))
     monkeypatch.setattr(pipeline, "get_llm", lambda s: FakeJudge())
+    monkeypatch.setattr(pipeline, "ViewGenerator", FakeViews)
     spec = ShapeSpec(**spec_dict(reference_view="front"))
     res = asyncio.run(pipeline.run("", spec=spec, run_dir=tmp_path, image=photo()))
     return res, calls, judged
 
 
-def test_run_traces_the_front_view_from_the_photo(tmp_path, monkeypatch):
+def test_run_traces_the_view_generated_from_the_photo(tmp_path, monkeypatch):
     photo_svg = espresso_svg(("vase", "M432 164 H592 V484 H432 Z"))  # also 1:2
     res, calls, judged = run_with_photo(tmp_path, monkeypatch, photo_svg)
 
@@ -235,7 +245,8 @@ def test_run_traces_the_front_view_from_the_photo(tmp_path, monkeypatch):
     assert res["description"] == "a blue glass vase"  # photo only: named by the planner
     assert res["views"]["front"]["from_image"] is True and judged[0] is True
     first = res["candidates"]["front"][0]
-    assert first["label"] == "the photo" and first["accepted"]
+    assert first["label"] == "the generated view" and first["accepted"]
+    assert res["generated_views"] == {"front": "generated/front.jpg"}
     assert res["reference_image"] == "reference_image.jpg" and (tmp_path / "reference_image.jpg").exists()
     # the viewer picture is the labelled drawing of the photo, not the isometric text one
     ref_calls = [c for c in calls if c["labels"]]

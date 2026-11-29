@@ -222,6 +222,72 @@
     font-size: 12px; color: var(--ink); background: var(--sheet); border: 0; box-shadow: 0 4px 14px rgba(10,30,24,.3);
     border-radius: var(--r-md); padding: 4px 8px; white-space: nowrap; }
   .cmplabel span { display: block; color: var(--graphite); font-size: 11px; }
+  /* view editor: the view cube, the drawings, their parts */
+  #editBtn { width: 100%; margin-top: 8px; }
+  /* the editor came from the dark theme: its colour names, mapped onto the cutting mat's */
+  #editor { --bg: var(--sheet); --panel: var(--field); --line: var(--rule); --text: var(--ink);
+    --dim: var(--graphite); --accent: var(--cut);
+    position: absolute; inset: 0; background: var(--sheet); color: var(--ink); overflow: auto;
+    padding: 14px 18px 30px; display: none; z-index: 6; }
+  body.editing #editor { display: block; }
+  .edhead { display: flex; align-items: center; gap: 12px; margin-bottom: 10px; }
+  .edhead h3 { margin: 0; font-size: 15px; }
+  .edhead .grow { flex: 1; }
+  #edmsg { font-size: 12.5px; color: var(--dim); }
+  #edmsg.err { color: var(--bad); }
+  .edtop { display: grid; grid-template-columns: minmax(260px, 340px) 1fr; gap: 16px; }
+  .cubewrap { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 8px; }
+  #cube { width: 100%; aspect-ratio: 1; display: block; cursor: pointer; }
+  .facebar { display: grid; grid-template-columns: repeat(3, 1fr); gap: 4px; margin-top: 6px; }
+  .facebar button { padding: 5px 6px; font-size: 11.5px; }
+  .facebar button.req::after { content: " *"; color: var(--warn); }
+  .facebar button.has { border-color: var(--ok); }
+  .facebar button.on { border-color: var(--accent); color: var(--accent); }
+  #faceinfo { font-size: 13px; color: var(--dim); }
+  #faceinfo b { color: var(--text); }
+  #faceinfo .links { margin-top: 6px; }
+  .edpics { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 10px; }
+  .edpics figure { margin: 0; width: 120px; background: #fff; border-radius: 6px; overflow: hidden; }
+  .edpics img { width: 100%; aspect-ratio: 4/3; object-fit: contain; display: block; }
+  .edpics figcaption { background: var(--bg); color: var(--dim); font-size: 10.5px; padding: 2px 6px; }
+  #editor h4 { font-size: 12px; text-transform: uppercase; letter-spacing: .08em; color: var(--dim); margin: 16px 0 8px; font-weight: 600; }
+  #editor h4 b { color: var(--accent); }
+  .drawings { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 8px; }
+  .dcard { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 6px; cursor: pointer; }
+  .dcard:hover { border-color: var(--dim); }
+  .dcard.sel { border-color: var(--accent); }
+  .dcard img { width: 100%; aspect-ratio: 4/3; object-fit: contain; background: #fff; border-radius: 4px; display: block; }
+  .dcard div { font-size: 11.5px; color: var(--dim); margin-top: 4px; }
+  .dcard .on { color: var(--ok); }
+  .parted { display: grid; grid-template-columns: minmax(240px, 1fr) minmax(240px, 1fr); gap: 14px; }
+  #partsvg { background: #fff; border-radius: 8px; padding: 6px; min-height: 120px; }
+  #partsvg svg { width: 100%; height: auto; max-height: 380px; display: block; }
+  #partsvg g[id^="component"] { cursor: pointer; transition: opacity .12s; }
+  #partsvg g.off { opacity: .12; }
+  #partsvg g.hl { filter: drop-shadow(0 0 5px var(--cut)) drop-shadow(0 0 2px var(--cut)); }
+  #partlist { list-style: none; margin: 0; padding: 0; font-size: 13px; }
+  #partlist li { display: flex; align-items: center; gap: 8px; padding: 5px 6px; border-bottom: 1px dashed var(--line); cursor: pointer; }
+  #partlist li:hover, #partlist li.hl { background: var(--panel); }
+  #partlist li input { width: auto; accent-color: var(--accent); }
+  #partlist li.off span { text-decoration: line-through; color: var(--dim); }
+  #partlist small { color: var(--dim); margin-left: auto; font-size: 11px; }
+  #svgsrc { min-height: 180px; font: 11.5px/1.4 ui-monospace, SFMono-Regular, Menlo, monospace; margin-top: 6px; }
+  .parted details summary { cursor: pointer; color: var(--dim); font-size: 12.5px; margin-top: 10px; }
+  .parted .row button { flex: none; }
+  #rebuild { margin-top: 16px; width: 100%; font-size: 15px; padding: 11px; }
+  .facebar button { position: relative; }
+  .fx { display: inline-block; margin-left: 6px; padding: 0 5px; border-radius: 4px; color: var(--dim); font-weight: 700; line-height: 1.2; }
+  .fx:hover { background: var(--bad); color: #fff; }
+  .chipx { display: inline-flex; align-items: center; border: 1px solid rgba(60,207,145,.35); border-radius: 99px; padding: 0 2px 0 7px; margin: 2px 2px 0 0; }
+  .chipx .fx { margin-left: 2px; }
+  .edpics figure { position: relative; }
+  .edpics .px { position: absolute; top: 3px; right: 3px; width: 22px; height: 22px; padding: 0; border-radius: 50%;
+    background: rgba(15,17,21,.75); color: #fff; font-size: 14px; line-height: 22px; }
+  .edpics .px:hover { background: var(--bad); }
+  .edpics .showpics { align-self: center; font-size: 12px; padding: 6px 10px; }
+  .gen { display: flex; gap: 8px; margin-top: 10px; }
+  .gen input { flex: 1; padding: 7px 9px; font-size: 12.5px; }
+  .gen button { flex: none; font-size: 12.5px; padding: 7px 12px; }
   @media (max-width: 1100px) {
     .app { grid-template-columns: 290px 1fr; grid-template-rows: auto 1fr auto; }
     aside.right { grid-column: 1 / -1; border-left: 0; border-top: 1px solid var(--rule); max-height: 42vh; }
@@ -290,6 +356,31 @@
     <div class="title" id="title"></div>
     <div class="empty" id="empty">Pick a recent object or generate a new one.</div>
     <div id="cmplabels"></div>
+    <section id="editor">
+      <div class="edhead"><h3>Views on the cube</h3><span id="edmsg"></span><span class="grow"></span>
+        <button class="ghost" id="edClose">Close</button></div>
+      <div class="edtop">
+        <div class="cubewrap"><canvas id="cube"></canvas><div class="facebar" id="facebar"></div></div>
+        <div>
+          <div id="faceinfo"></div>
+          <div class="edpics" id="edpics"></div>
+        </div>
+      </div>
+      <h4>Drawings: click one to put it on the <b id="selFaceName">front</b> face</h4>
+      <div class="drawings" id="drawings"></div>
+      <h4>Parts of <b id="partsTitle">–</b>: click a part to remove it or bring it back</h4>
+      <div class="parted">
+        <div id="partsvg"></div>
+        <div>
+          <ul id="partlist"></ul>
+          <details id="srcbox"><summary>Edit the SVG source</summary>
+            <textarea id="svgsrc" spellcheck="false"></textarea>
+            <div class="row"><button class="ghost" id="svgApply">Apply</button><button class="ghost" id="svgReset">Back to F13's drawing</button></div>
+          </details>
+        </div>
+      </div>
+      <button id="rebuild">Rebuild the solid from these views</button>
+    </section>
     <section id="dev">
       <h3>F13 Espresso calls</h3>
       <div id="devhead">Pick a run or generate one.</div>
@@ -310,6 +401,7 @@
     <div id="cmp"><div class="gemhint">Pick an object.</div></div>
     <h2>Espresso drew</h2>
     <div class="pics" id="pics"></div>
+    <button class="ghost" id="editBtn" hidden>Edit views and parts</button>
     <h2>Layer</h2>
     <div id="layer"><div id="layersvg"></div><div id="layerinfo">Hover the stack or drag Build.</div></div>
     <h2>Download</h2>

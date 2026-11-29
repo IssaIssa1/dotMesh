@@ -22,8 +22,8 @@ from scipy.spatial import cKDTree
 
 from ..spec import Interior, ShapeSpec
 from ..vision.silhouette import mirror_iou
-from .profile import mask_contours_mm
-from .solids import Solid
+from .profile import RadiusProfile, mask_contours_mm, square_ends
+from .solids import SEGMENTS, Solid, revolve
 
 VIEWS = ("front", "side", "top")
 # The image axis each view is mirrored about, per mirror plane: 1 = left-right, 0 = top-bottom.
@@ -509,6 +509,14 @@ def _open_cavity(cav: Manifold, H: float, interior: Interior) -> tuple[Manifold,
     return max(parts, key=lambda p: p.volume()), "cavity pinched apart; kept the largest part"
 
 
+def _largest(m: Manifold) -> tuple[Manifold, int]:
+    """The largest piece of m, and how many others were dropped."""
+    parts = m.decompose()
+    if len(parts) <= 1:
+        return m, 0
+    return max(parts, key=lambda p: p.volume()), len(parts) - 1
+
+
 def _main_bodies(m: Manifold, min_share: float = 0.02) -> tuple[Manifold, int]:
     """Drop fragments where the views disagree (each under min_share of the volume)."""
     parts = m.decompose()
@@ -578,6 +586,123 @@ def _touches_itself(m: Manifold, tol: float = 1e-4) -> bool:
     gets an open mesh."""
     v = np.asarray(m.to_mesh().vert_properties)[:, :3]
     return bool(cKDTree(v).query_pairs(tol))
+def round_body(top: np.ndarray) -> bool:
+    """The top view's body (appendage cut off) is a circle: square bounding box, filled like
+    a disc. Then the body is a solid of revolution (a mug), and a hull of two views would
+    leave it square where it tapers below the rim."""
+    body, _ = body_without_appendage(top)
+    h, w = body.shape
+    fill = body.sum() / float(h * w)
+    return 0.87 <= w / h <= 1.15 and abs(fill - np.pi / 4) <= 0.06
+
+
+def _front_body(front: np.ndarray) -> tuple[np.ndarray, float]:
+    """The front view's body in the mask's own pixel frame (appendage removed) and its axis
+    column. Same construction as body_without_appendage, without the crop."""
+    h, w = front.shape
+    _, n = _mirror_line(front, span=0.3)
+    p = 2
+    big = _padded_about(front, n, p)
+    lo = min(0, n - (w - 1))
+    body = (big & big[:, ::-1])[p:p + h, p - lo:p - lo + w]
+    return body, n / 2
+
+
+def appendage_side(mask: np.ndarray) -> int:
+    """+1 when the appendage sticks out to the image's right of the body, -1 to the left, 0
+    when no appendage shows."""
+    body, axis = _front_body(mask)
+    app = ndimage.binary_opening(mask & ~body, iterations=2)
+    c = int(axis)
+    right, left = int(app[:, c + 1:].sum()), int(app[:, :c].sum())
+    if max(right, left) < 0.01 * mask.sum():
+        return 0
+    return 1 if right > left else -1
+
+
+def revolved_body_with_appendage(hull: Manifold, front_raw: np.ndarray, front: np.ndarray,
+                                 top: np.ndarray, W: float, H: float, interior: Interior,
+                                 rim: bool = False) -> tuple[Manifold, list[str]] | None:
+    """A round body revolved from the front view's body profile, plus the appendage taken
+    from the hull. The appendage is the hull where the front view shows the appendage,
+    grown a little into the body so the two overlap, and only as deep as the top view shows
+    it, so the hull's square flanks beside the body do not come with it.
+
+    The profile comes from the drawing as traced (front_raw), not from the mask whose base
+    arc was filled: filling makes a foot as wide as the arc, a ledge once revolved. The base
+    (and an open rim) are squared on the profile instead, as for a revolved object.
+    None when no appendage shows."""
+    h, w = front.shape
+    px = W / w
+    body_raw, _ = _front_body(front_raw)
+    if body_raw.any(axis=1).sum() < 0.8 * h:
+        return None
+    has = body_raw.any(axis=1)
+    left = body_raw.argmax(axis=1)
+    right = w - 1 - body_raw[:, ::-1].argmax(axis=1)
+    half = np.where(has, (right - left + 1) / 2.0, 0.0)
+    half = ndimage.median_filter(half, size=5, mode="nearest")
+    z = (h - np.arange(h) - 0.5) * (H / h)
+    order = np.argsort(z)
+    zs = np.linspace(0, H, max(200, h // 2))
+    prof = RadiusProfile(zs, np.interp(zs, z[order], half[order] * px), 1.0, 0.0)
+    prof, _ = square_ends(prof, bottom_frac=0.08, top_frac=0.04 if rim else 0.0)
+
+    body, axis = _front_body(front)
+    fx = (axis + 0.5) * px - W / 2
+    appendage = front & ~body
+    appendage[:, :int(axis) + 1] = False  # the appendage is on +X (the hull mirrors the front view to put it there)
+    appendage = ndimage.binary_opening(appendage, iterations=2)  # drop the body's edge fringe
+    if appendage.sum() < 0.01 * front.sum():
+        return None
+
+    # the appendage's depth (Y) from the top view, in the frame registered_top uses
+    tbody, taxis = _front_body(top)
+    tapp = top & ~tbody
+    tapp[:, :int(taxis) + 1] = False
+    tapp = ndimage.binary_opening(tapp, iterations=2)
+    rows = np.flatnonzero(tapp.any(axis=1))
+    if not len(rows):
+        return None
+    s = _top_scale(front, top, W)
+    D = top.shape[0] * s
+    # padded by a pixel: the hull's own appendage faces come from these rows, and a box face
+    # coplanar with them leaves slivers after the intersection
+    pad = s + 0.2
+    y1 = (top.shape[0] - rows[0]) * s - D / 2 + pad
+    y0 = (top.shape[0] - rows[-1] - 1) * s - D / 2 - pad
+    zone = Manifold.cube((4 * W, y1 - y0, H + 4)).translate((-2 * W, y0, -2))
+
+    k_mm = max(1.5, 0.02 * W)
+    grown = ndimage.binary_dilation(appendage, iterations=max(1, int(round(k_mm / px))))
+    part = hull ^ prism(section(grown, "front", W, W, H), "front", W, 4 * W, H) ^ zone
+    if part.is_empty():
+        return None
+
+    # Turned by an odd fraction of a facet, so neither a meridian (an edge on Y = 0) nor a
+    # facet (a face square to X, a hair off the hull's own face at the body's edge) lines up
+    # with the appendage: near-coincident faces leave zero-area slivers after the union.
+    turn = 0.37 * 360.0 / SEGMENTS
+
+    def place(m: Manifold) -> Manifold:
+        return m.rotate((0, 0, turn)).translate((fx, 0, 0))
+
+    shell = revolve(prof.z, prof.r, interior)
+    solid = place(shell.manifold)
+    wall = float(interior.wall_mm or 0) if interior.type == "hollow" else 0.0
+    if wall > 0:
+        # Keep the appendage out of the cavity: trim it to the outer part of the wall, which
+        # it still overlaps. (Cutting the cavity out of the union instead, as outer - shell,
+        # leaves skins: the two revolves are simplified separately and differ by a hair.)
+        inset = np.maximum(prof.r - 0.5 * min(k_mm, wall), 0.0)
+        part = part - place(revolve(prof.z, inset, Interior()).manifold)
+    solid = solid + part
+    solid, dropped = _largest(solid)
+    notes = ["round body revolved from the front view's body profile; the appendage is taken "
+             f"from the visual hull, {y1 - y0 - 2 * pad:.1f} mm deep as the top view shows it"] + shell.notes
+    if dropped:
+        notes.append(f"dropped {dropped} piece(s) of the appendage that did not touch the body")
+    return solid, notes
 
 
 @dataclass
@@ -630,27 +755,50 @@ def build(masks: dict[str, np.ndarray], spec: ShapeSpec, rim_views: set[str] = f
     # one may be drawn facing the other way (a handle on the left). Mismatched views carve
     # each other away, yet each silhouette can still reproject fully (G9 stays at 1), so the
     # orientation that keeps clearly more volume wins; ties keep the drawings as they are.
+    # An appendage is a few percent of the volume, too little for that test: with one, which
+    # side of the body it is on is read directly in the front and in the top view.
     carved = carve(prep.masks, nudges[0])
     drawn_volume, flipped = carved[1].volume(), []
-    for views in FLIP_OPTIONS[axis]:
-        if not set(views) <= set(drawn):
-            continue  # the stand-in front is symmetric
-        alt = dict(prep.masks, **{v: prep.masks[v][:, ::-1] for v in views})
-        alt_carved = carve(alt, nudges[0])
-        if alt_carved[1].volume() > max(1.03 * drawn_volume, carved[1].volume()):
-            carved, flipped, best_masks = alt_carved, list(views), alt
-    if flipped:
-        prep.masks = best_masks
-        notes.append(f"{' and '.join(flipped)} view{'s' if len(flipped) > 1 else ''} mirrored to agree "
-                     f"with the top view (hull volume {drawn_volume / carved[1].volume():.0%} of the mirrored "
-                     f"one as drawn)")
+    sf = st = 0
+    if prep.side_derived:
+        sf, st = appendage_side(prep.masks["front"]), appendage_side(prep.masks["top"])
+    if sf and st:
+        if sf != st:
+            alt = dict(prep.masks, front=prep.masks["front"][:, ::-1])
+            carved, flipped, prep.masks = carve(alt, nudges[0]), ["front"], alt
+            notes.append("front view mirrored: its appendage was on the other side from the top view's")
+    else:
+        for views in FLIP_OPTIONS[axis]:
+            if not set(views) <= set(drawn):
+                continue  # the stand-in front is symmetric
+            alt = dict(prep.masks, **{v: prep.masks[v][:, ::-1] for v in views})
+            alt_carved = carve(alt, nudges[0])
+            if alt_carved[1].volume() > max(1.03 * drawn_volume, carved[1].volume()):
+                carved, flipped, best_masks = alt_carved, list(views), alt
+        if flipped:
+            prep.masks = best_masks
+            notes.append(f"{' and '.join(flipped)} view{'s' if len(flipped) > 1 else ''} mirrored to agree "
+                         f"with the top view (hull volume {drawn_volume / carved[1].volume():.0%} of the mirrored "
+                         f"one as drawn)")
 
     for attempt, nudge in enumerate(nudges):
         secs, hull = carved if attempt == 0 else carve(prep.masks, nudge)
         ious = {v: reprojection_iou(hull, v, secs[v]) for v in drawn}  # only for the solid kept
         hull, solid_notes = _main_hull(hull)
-        solid, hollow_notes = _hollowed(hull, secs, spec, W, D, H)
-        solid_notes += hollow_notes
+        # a round body with an appendage (a mug) is revolved from the front view's body profile;
+        # a hull of two views would leave it square where it tapers below the rim
+        revolved = None
+        if prep.side_derived and round_body(prep.masks["top"]):
+            raw = masks["front"].astype(bool)
+            revolved = revolved_body_with_appendage(
+                hull, raw[:, ::-1] if "front" in flipped else raw, prep.masks["front"], prep.masks["top"],
+                W, H, spec.interior, rim="front" in rim_views)
+        if revolved is not None:
+            solid, more = revolved
+            solid_notes += more
+        else:
+            solid, hollow_notes = _hollowed(hull, secs, spec, W, D, H)
+            solid_notes += hollow_notes
         if not _touches_itself(solid):
             break
     else:

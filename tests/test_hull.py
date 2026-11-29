@@ -549,3 +549,35 @@ def test_two_appendages_on_opposite_sides():
     assert contains(m, cx - 76, 0, 65) and not contains(m, cx - 60, 0, 65)  # the handle and its loop
     assert m.genus() == 1 and printable(m) and hb.gates["G9_reprojection"]["pass"]
 
+def test_rebuild_from_the_view_cube(tmp_path, monkeypatch):
+    """A drawing put on the back face is mirrored onto the front; a part the user removes is
+    gone even when the name rule would keep it, and one the user keeps stays; two faces
+    giving one view are refused."""
+    from dotmesh import pipeline
+
+    monkeypatch.setenv("RUNS_DIR", str(tmp_path))
+    parent = tmp_path / "parent"
+    parent.mkdir()
+    spec = mug_spec(type="hollow", wall_mm=4, open_top=True)
+    spec.bbox_mm.H = 95.0
+    (parent / "spec.json").write_text(spec.model_dump_json())
+    body = ("body", "M300 150 H600 V520 A150 30 0 0 1 300 520 Z")
+    rim = ("opening", "M300 150 A150 30 0 0 1 600 150 A150 30 0 0 1 300 150 Z")
+    handle_left = ("handle", "M300 250 H140 V450 H300 V420 H170 V280 H300 Z")  # seen from the back
+    back = espresso_svg(body, rim, handle_left)
+    top = espresso_svg(("body", "M300 344 A150 150 0 1 1 600 344 A150 150 0 1 1 300 344 Z"),
+                       ("handle", "M590 329 H760 V359 H590 Z"))
+    faces = [pipeline.FaceEdit("back", back, ["component-2"]), pipeline.FaceEdit("top", top, [])]
+
+    res = pipeline.rebuild("parent", faces, run_dir=tmp_path / "edit")
+    assert res["status"] == "ok", res["best_effort"]
+    assert res["faces"]["back"]["removed"] == ["opening"] and res["views"]["front"]["face"] == "back"
+    built = (tmp_path / "edit" / res["views"]["front"]["svg"]).read_text()
+    assert "opening" not in built and "handle" in built
+    assert not any("front view mirrored" in n for n in res["notes"])  # the back face already flipped it
+    assert res["mesh"]["watertight"] and res["mesh"]["bodies"] == 1
+
+    both = pipeline.faces_by_view(spec, faces + [pipeline.FaceEdit("front", back)])
+    assert [fe.face for fe in both["front"]] == ["back", "front"]  # opposite faces combine
+    with pytest.raises(ValueError, match="needs a drawing on the top"):
+        pipeline.faces_by_view(spec, faces[:1])
