@@ -34,7 +34,7 @@ function resize() {
   camera.aspect = r.width / r.height;
   camera.updateProjectionMatrix();
 }
-addEventListener("resize", resize);
+new ResizeObserver(() => { resize(); frameCompare(); }).observe(canvas.parentElement);
 resize();
 
 // ---------- slice SVG -> THREE.Shape (our SVGs hold only "M x y L x y ... Z" polygons) ----------
@@ -73,10 +73,11 @@ async function loadRun(id) {
   const res = await (await fetch(`/runs/${id}/result.json`)).json();
   if (res.status === "failed") { log(`That run failed: ${res.error}`, "err"); return; }
   Object.assign(state, { id, res, variants: [], model: null });
+  document.querySelector("aside.right").classList.remove("nomodel");
   clearTimeout(state.varTimer);
   $("empty").style.display = "none";
   document.querySelectorAll(".run").forEach((e) => e.classList.toggle("sel", e.dataset.id === id));
-  state.lineage = await fetch(`/runs/${id}/lineage.json`).then((r) => (r.ok ? r.json() : null)).catch(() => null);
+  state.lineage = await fetch(`/api/runs/${id}/lineage`).then((r) => (r.ok ? r.json() : null)).catch(() => null);
   $("talkChange").disabled = !!recording;
   $("gemRun").disabled = !hasModel(res);
   renderPanels(res);
@@ -194,6 +195,9 @@ function setMode(m) {
   $("mLayers").classList.toggle("on", m === "layers");
   $("mSolid").classList.toggle("on", m === "solid");
   $("mCompare").classList.toggle("on", m === "compare");
+  // Explode and Build move the layer stack: off in Solid and Compare, where they did nothing
+  $("explode").disabled = $("build").disabled = m !== "layers";
+  if (m !== "layers") setPlaying(false);
   if (m === "compare") buildCompare();
   else {
     $("cmplabels").innerHTML = "";
@@ -215,11 +219,20 @@ $("mLayers").onclick = () => setMode("layers");
 $("mSolid").onclick = () => setMode("solid");
 $("mCompare").onclick = () => setMode("compare");
 $("explode").oninput = (e) => { state.explode = +e.target.value; };
-$("build").oninput = (e) => { state.buildAnim = null; setBuild(+e.target.value); selectPlate(Math.max(0, +e.target.value - 1)); };
-$("play").onclick = () => {
-  setMode("layers");
-  state.buildAnim = { k: 0, t0: performance.now(), dur: Math.min(9000, 2500 + state.plates.length * 25) };
-};
+$("build").oninput = (e) => { setPlaying(false); setBuild(+e.target.value); selectPlate(Math.max(0, +e.target.value - 1)); };
+// Play drops the layers in one by one; pressing it again stops on the full stack
+function setPlaying(on) {
+  if (on) {
+    setMode("layers");
+    state.buildAnim = { k: 0, t0: performance.now(), dur: Math.min(9000, 2500 + state.plates.length * 25) };
+  } else if (state.buildAnim) {
+    state.buildAnim = null;
+    setBuild(state.plates.length);
+  }
+  $("play").textContent = on ? "Stop" : "Play";
+  $("play").classList.toggle("on", on);
+}
+$("play").onclick = () => setPlaying(!state.buildAnim);
 
 // ---------- picking ----------
 const ray = new THREE.Raycaster();
@@ -275,7 +288,7 @@ function renderDownloads() {
   const id = state.id, vid = state.model, base = state.base;
   const qv = vid ? `?variant=${encodeURIComponent(vid)}` : "";
   $("dl").innerHTML = [
-    [`/api/runs/${id}/model.3mf${qv}`, "3MF (Bambu)"], [`${base}/mesh.stl`, "STL (print)"],
+    [`${base}/mesh.stl`, "STL (print)"],
     [`${base}/mesh.glb`, "GLB (3D)"], [`/api/runs/${id}/slices.zip${qv}`, "Slices ZIP"],
     vid ? [`${base}/sections.json`, "Sections"] : [`/api/runs/${id}/report.pdf`, "Report (PDF)"],
   ].map(([h, t]) => `<a href="${h}" download>${t}</a>`).join("");
@@ -318,10 +331,11 @@ function renderBambu() {
 
   $("bambu").innerHTML =
     `<div class="bambu-head"><span><span class="bambu-dot${bm.installed ? " live" : ""}"></span>` +
-      `<b>${bm.installed ? esc(bm.app_name || "BambuStudio.app") : "Mock Slicer Mode"}</b></span>` +
+      `<b>${bm.installed ? esc(bm.app_name || "BambuStudio.app") : "Bambu Studio not found"}</b></span>` +
       `<span class="pill ${fits || bm.fit ? "ok" : "warn"}">${fits ? "Fits plate" : bm.fit ? `Scaled ${Math.round(fitScale * 100)}%` : "Oversized"}</span></div>` +
+    (bm.installed ? "" : `<div class="bambu-note">You get a 3MF file with the printer and preset set, ready to open in Bambu Studio.</div>`) +
     `<select id="bambuPrinter" aria-label="Bambu printer model">${bm.printers.map((p) =>
-      `<option value="${esc(p.id)}"${p.id === pr.id ? " selected" : ""}>${esc(p.name)} (${p.bed_mm.join("×")} mm)</option>`).join("")}</select>` +
+      `<option value="${esc(p.id)}"${p.id === pr.id ? " selected" : ""}>${esc(p.name.replace(/^Bambu Lab /, ""))} · ${p.bed_mm.join("×")} mm</option>`).join("")}</select>` +
     (!fits ? `<label class="bambu-fit"><input type="checkbox" id="bambuFit"${bm.fit ? " checked" : ""}>` +
       `Auto-scale to ${Math.round(fitScale * 100)}% so ${W.toFixed(0)}×${D.toFixed(0)}×${H.toFixed(0)} mm fits bed</label>` : "") +
     `<div class="bambu-meta">` +
@@ -330,8 +344,8 @@ function renderBambu() {
     `</div>` +
     `<div class="bambu-btns">` +
       `<button type="button" class="bambu-go" id="bambuOpen"${bm.busy ? " disabled" : ""}>` +
-        `${bm.busy ? "Sending…" : bm.installed ? "Open in Bambu Studio" : "Send to Bambu (Mock)"}</button>` +
-      (bm.installed ? `<button type="button" class="ghost bambu-mock" id="bambuMock"${bm.busy ? " disabled" : ""} title="Simulate slicer handoff without opening the desktop app">Mock</button>` : "") +
+        `${bm.busy ? "Preparing…" : bm.installed ? "Open in Bambu Studio" : "Prepare 3MF for Bambu Studio"}</button>` +
+      (bm.installed ? `<button type="button" class="ghost bambu-mock" id="bambuMock"${bm.busy ? " disabled" : ""} title="Make the 3MF to download, without opening Bambu Studio">3MF only</button>` : "") +
     `</div>` +
     (bm.msg ? `<div class="bambu-msg ${bm.msg.cls}">${bm.msg.html}</div>` : "");
 
@@ -372,8 +386,8 @@ async function sendToBambu(mock) {
       bm.msg = { cls: "ok", html: `Opened <b>${esc(j.file)}</b> in ${esc(j.app_name)} · ${esc(s.printer.name)} · ~${s.filament_pla_g} g PLA` };
       log(`Opened ${j.file} in ${j.app_name}`);
     } else {
-      bm.msg = { cls: "ok", html: `Mock handoff ready for <b>${esc(s.printer.name)}</b> (${esc(s.preset)}, ~${s.filament_pla_g} g PLA) · <a href="${esc(j.download_url)}" download>Download ${esc(j.file)}</a>` };
-      log(`Mock Bambu handoff ready: ${j.file} (${s.printer.name})`);
+      bm.msg = { cls: "ok", html: `Ready for <b>${esc(s.printer.name)}</b> (${esc(s.preset)}, ~${s.filament_pla_g} g PLA) · <a href="${esc(j.download_url)}" download>Download ${esc(j.file)}</a>` };
+      log(`Bambu 3MF ready: ${j.file} (${s.printer.name})`);
     }
   } catch (e) {
     bm.msg = { cls: "err", html: esc(e.message || String(e)) };
@@ -486,13 +500,13 @@ async function buildCompare() {
     const m = new THREE.Mesh(geoms[i], new THREE.MeshStandardMaterial({ color: it.color, roughness: 0.55, metalness: 0.05 }));
     m.position.set(x + w / 2 - (b.min.x + b.max.x) / 2, -b.min.y, -(b.min.z + b.max.z) / 2);
     state.cmp.add(m);
-    state.cmpItems.push({ ...it, mesh: m, top: b.max.y - b.min.y, cx: x + w / 2 });
+    state.cmpItems.push({ ...it, mesh: m, top: b.max.y - b.min.y, cx: x + w / 2, depth: b.max.z - b.min.z });
     x += w + gap;
   });
   const total = x - gap;
   state.cmp.children.forEach((m) => { m.position.x -= total / 2; });
   state.cmpItems.forEach((c) => { c.cx -= total / 2; });
-  state.cmpSpan = { total, H: Math.max(...state.cmpItems.map((c) => c.top), 1) };
+  state.cmpSpan = { total, H: Math.max(...state.cmpItems.map((c) => c.top), 1), D: Math.max(...state.cmpItems.map((c) => c.depth), 1) };
   $("cmplabels").innerHTML = state.cmpItems.map((c, i) =>
     `<div class="cmplabel" id="cl${i}" style="border-color:${hex(c.color)}">${esc(c.name)}${c.sub ? `<span>${esc(c.sub)}</span>` : ""}</div>`).join("");
   frameCompare();
@@ -500,11 +514,15 @@ async function buildCompare() {
 
 function frameCompare() {
   if (!state.cmpSpan || state.mode !== "compare") return;
-  const { total, H } = state.cmpSpan;
+  const { total, H, D } = state.cmpSpan;
   const size = Math.max(total, H);
   grid.scale.setScalar(size * 1.6);
-  controls.target.set(0, H * 0.3, 0);
-  camera.position.set(0, H * 1.2 + size * 0.4, size * 1.45);
+  controls.target.set(0, H * 0.4, 0);
+  // far enough back that the whole row fits across the view, and the tallest model up and down
+  const vf = THREE.MathUtils.degToRad(camera.fov) / 2;
+  const hf = Math.atan(Math.tan(vf) * camera.aspect);
+  const dist = D / 2 + Math.max(((total + D) / 2) * 1.12 / Math.tan(hf), H * 0.85 / Math.tan(vf));
+  camera.position.set(0, H * 0.4 + dist * 0.38, dist);
   camera.near = size / 400; camera.far = size * 50; camera.updateProjectionMatrix();
   controls.autoRotate = false;
 }
@@ -516,7 +534,7 @@ function placeCompareLabels() {
   state.cmpItems.forEach((c, i) => {
     const el = $(`cl${i}`);
     if (!el) return;
-    _v.set(c.cx, 0, state.cmpSpan.total * 0.04 + 1).project(camera); // just in front of the base
+    _v.set(c.cx, 0, c.depth / 2 + 1).project(camera); // under the front edge of its base
     el.style.left = `${((_v.x + 1) / 2) * r.width}px`;
     el.style.top = `${((1 - _v.y) / 2) * r.height + 8}px`;
   });
@@ -558,6 +576,7 @@ function log(text, cls = "") {
   $("log").querySelectorAll("li").forEach((e) => e.classList.remove("last"));
   if (!cls) li.classList.add("last");
   $("log").prepend(li);
+  $("log").hidden = $("progressHead").hidden = false;
 }
 
 // ---------- reference photo ----------
@@ -628,7 +647,7 @@ const addPhotos = async (files) => { for (const f of [...(files || [])]) await a
 function renderPhotos() {
   const opts = [["", "which side? (auto)"], ["front", "front"], ["side", "side (from the right)"], ["top", "top (from above)"]];
   $("photoList").innerHTML = state.images.map((p, i) =>
-    `<div class="ph"><img src="${p.src}" alt="photo ${i + 1}"><span title="${esc(p.name)}">${esc(p.name)}</span>` +
+    `<div class="ph"><img src="${p.src}" alt="photo ${i + 1}"><span title="${esc(p.name)}">Photo ${i + 1}</span>` +
     `<select data-i="${i}">${opts.map(([v, t]) => `<option value="${v}"${p.view === v ? " selected" : ""}>${t}</option>`).join("")}</select>` +
     `<button type="button" class="ghost" data-i="${i}">Remove</button></div>`).join("");
   $("photoList").querySelectorAll("select").forEach((e) => { e.onchange = () => { state.images[+e.dataset.i].view = e.value; }; });
@@ -726,7 +745,13 @@ function renderChoices(id, ev) {
   };
 }
 
-async function follow(id, { reference = true } = {}) {
+state.following = new Set();
+async function follow(id, opts) {
+  state.following.add(id);
+  try { return await followRun(id, opts); } finally { state.following.delete(id); }
+}
+
+async function followRun(id, { reference = true } = {}) {
   setDevRun(id);
   let seen = 0, loaded = false, waits = 0, shownChoice = null;
   for (;;) {
@@ -761,18 +786,60 @@ async function follow(id, { reference = true } = {}) {
 
 const hasModel = (r) => r.status === "ok" || r.status === "best_effort";
 
+// a run still going (or paused for you to pick drawings) can be picked up again after a reload
+const isLive = (r) => r.status === "waiting" || r.status === "running";
+const NOTHUMB = { waiting: "Pick drawings", running: "Drawing…", failed: "Failed", interrupted: "Stopped" };
+
 async function refreshRuns() {
   const runs = await (await fetch("/api/runs")).json();
-  // dev mode also lists failed and running runs, so their F13 calls can be inspected
-  $("runs").innerHTML = runs.filter((r) => state.dev || hasModel(r)).map((r) =>
-    `<div class="run${r.id === state.id || r.id === state.devRun ? " sel" : ""}" role="button" tabindex="0" data-id="${r.id}" data-model="${hasModel(r) ? 1 : 0}">` +
-    (r.thumb ? `<img src="/runs/${r.id}/${r.thumb}" alt="">` : `<img alt="" src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='4' height='3'/%3E">`) +
-    `<div>${state.dev ? `<span class="st ${r.status}">${esc(r.status || "")}</span> ` : ""}${esc(r.description || r.id)}</div></div>`).join("");
+  // dev mode also lists failed and interrupted runs, so their F13 calls can be inspected
+  $("runs").innerHTML = runs.filter((r) => state.dev || hasModel(r) || isLive(r)).map((r) => {
+    const name = r.description || r.id;
+    return `<div class="run${r.id === state.id || r.id === state.devRun ? " sel" : ""}" role="button" tabindex="0" data-id="${r.id}" title="${esc(name)}">` +
+      (r.thumb ? `<img src="/runs/${r.id}/${r.thumb}" alt="">`
+        : `<div class="nothumb ${esc(r.status || "")}">${NOTHUMB[r.status] || esc(r.status || "No picture")}</div>`) +
+      `<div>${state.dev ? `<span class="st ${r.status}">${esc(r.status || "")}</span> ` : ""}${esc(name)}</div></div>`;
+  }).join("");
   document.querySelectorAll(".run").forEach((e) => {
-    e.onclick = () => (e.dataset.model === "1" ? loadRun(e.dataset.id) : setDevRun(e.dataset.id));
+    const r = runs.find((x) => x.id === e.dataset.id);
+    e.onclick = () => (hasModel(r) ? loadRun(r.id) : isLive(r) ? resumeRun(r) : (showNoModel(r), setDevRun(r.id)));
     e.onkeydown = (ev) => { if (ev.key === "Enter" || ev.key === " ") { ev.preventDefault(); e.onclick(); } };
   });
   return runs;
+}
+
+// A run without a model (failed, stopped, or still drawing): clear the last object's panels so
+// nothing on screen (downloads, Bambu, layers) belongs to a different run.
+function showNoModel(r) {
+  clearTimeout(state.varTimer);
+  setPlaying(false);
+  clearScene();
+  state.cmp.visible = false;
+  $("cmplabels").innerHTML = "";
+  Object.assign(state, { id: null, res: null, man: null, model: null, variants: [], cmpKey: "" });
+  document.querySelector("aside.right").classList.add("nomodel");
+  const what = { waiting: "Waiting for you to pick drawings", running: "Still drawing", failed: "Failed: no model",
+    interrupted: "Stopped before it finished: no model" }[r.status] || "No model";
+  $("title").innerHTML = `<b>${esc(r.description || r.id)}</b>${what}`;
+  $("empty").style.display = "";
+  $("empty").textContent = r.status === "waiting" ? "Pick the drawing for each view on the right, then build the solid."
+    : r.status === "running" ? "The solid appears here when the drawings are done."
+    : "This run has no model. Its F13 calls are in dev mode.";
+  for (const k of ["pics", "dl", "bambu", "cmp", "meta"]) $(k).innerHTML = "";
+  $("layersvg").innerHTML = "";
+  $("layerinfo").textContent = "No layers yet.";
+  $("editBtn").hidden = true;
+  $("talkChange").disabled = $("gemRun").disabled = true;
+  document.querySelectorAll(".run").forEach((e) => e.classList.toggle("sel", e.dataset.id === r.id));
+}
+
+async function resumeRun(r) {
+  showNoModel(r);
+  if (!state.following.has(r.id)) { follow(r.id); return; }
+  // already followed (this tab started it): put its choice back on screen
+  const s = await (await fetch(`/api/runs/${r.id}/status`)).json();
+  const last = (s.events || []).at(-1);
+  if (s.stage === "choose" && last?.offers) renderChoices(r.id, last);
 }
 
 // ---------- dev mode: every F13 call and its output ----------
@@ -1408,7 +1475,7 @@ function tick(now) {
     const shown = Math.min(state.plates.length, Math.floor(a.k));
     $("build").value = shown;
     if (shown > 0) selectPlate(shown - 1);
-    if (a.k >= state.plates.length + 1) { state.buildAnim = null; setBuild(state.plates.length); }
+    if (a.k >= state.plates.length + 1) setPlaying(false);
   }
   if (state.man) layoutPlates(now);
   placeCompareLabels();
@@ -1446,4 +1513,8 @@ $("pics").addEventListener("click", (e) => {
   z.hidden = false;
 });
 $("zoom").onclick = () => { $("zoom").hidden = true; };
-addEventListener("keydown", (e) => { if (e.key === "Escape") $("zoom").hidden = true; });
+addEventListener("keydown", (e) => {
+  if (e.key !== "Escape") return;
+  if (!$("zoom").hidden) $("zoom").hidden = true;
+  else if (document.body.classList.contains("editing") && e.target.tagName !== "TEXTAREA") $("edClose").click();
+});

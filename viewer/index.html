@@ -55,7 +55,8 @@
   .photos:empty { display: none; }
   .photos .ph { display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--graphite); }
   .photos img { width: 44px; height: 44px; object-fit: contain; background: #fff; border-radius: var(--r-sm); flex: none; }
-  .photos span { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .photos span { flex: none; white-space: nowrap; }
+  .photos select { flex: 1; min-width: 0; }
   .photos select { background: var(--field); color: var(--ink); border: 1px solid var(--rule); border-radius: var(--r-sm);
     padding: 3px 4px; font: inherit; font-size: 12px; }
   .photos button { padding: 3px 9px; font-size: 11.5px; }
@@ -83,20 +84,28 @@
   .run:hover { border-color: var(--graphite); }
   .run.sel { border-color: var(--mat); box-shadow: inset 0 0 0 1px var(--mat); }
   .run img { width: 100%; aspect-ratio: 4/3; object-fit: contain; background: #fff; border-radius: 2px; display: block; }
-  .run div { font-size: 11px; line-height: 1.3; color: var(--graphite); margin-top: 3px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  .run.sel div { color: var(--ink); }
+  .run > div:last-child { font-size: 11px; line-height: 1.3; color: var(--graphite); margin-top: 3px; overflow: hidden;
+    display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; min-height: 2.6em; }
+  .run .nothumb { aspect-ratio: 4/3; display: grid; place-items: center; text-align: center; padding: 4px; border-radius: 2px;
+    background: repeating-linear-gradient(135deg, var(--field) 0 6px, var(--sheet) 6px 12px); color: var(--graphite); font-size: 11px; font-weight: 600; }
+  .run .nothumb.waiting { color: var(--mat); background: #fff; outline: 1.5px dashed var(--mat); outline-offset: -4px; }
+  .run .nothumb.failed, .run .nothumb.interrupted { color: var(--bad); }
+  .run.sel > div:last-child { color: var(--ink); }
 
   /* the cutting mat */
-  .stage { position: relative; background: var(--mat); min-height: 0; min-width: 0; overflow: hidden; }
-  #c { width: 100%; height: 100%; display: block; }
+  .stage { position: relative; background: var(--mat); min-height: 0; min-width: 0; overflow: hidden;
+    display: grid; grid-template-rows: minmax(0, 1fr) auto; }
+  .view { position: relative; min-height: 0; overflow: hidden; }
+  #c { width: 100%; height: 100%; display: block; position: absolute; inset: 0; }
   .title { position: absolute; left: 22px; top: 18px; right: 22px; font-size: 13px; color: var(--mat-text);
     pointer-events: none; font-variant-numeric: tabular-nums; }
   .title b { color: var(--field); font-size: 24px; font-weight: 700; line-height: 1.15; display: block; margin-bottom: 2px;
     text-wrap: balance; max-width: 22em; }
   .empty { position: absolute; inset: 0; display: grid; place-items: center; color: var(--mat-text); pointer-events: none;
     text-align: center; font-size: 16px; }
-  .hud { position: absolute; left: 16px; right: 16px; bottom: 16px; display: flex; flex-wrap: wrap; gap: 10px 12px; align-items: center;
-    background: var(--sheet); border-radius: var(--r-md); padding: 8px 10px; box-shadow: 0 6px 20px rgba(10,30,24,.35); }
+  .hud { position: relative; display: flex; flex-wrap: wrap; gap: 8px 12px; align-items: center;
+    background: var(--sheet); border-top: 1px solid var(--rule); padding: 8px 12px; }
+  .hud label:has(input:disabled) { opacity: .4; }
   .hud .seg { display: flex; }
   .hud .seg button { border-radius: 0; }
   .hud .seg button:first-child { border-radius: var(--r-sm) 0 0 var(--r-sm); }
@@ -141,27 +150,35 @@
   .dl a { text-align: center; font-size: 13px; font-weight: 500; color: var(--ink); text-decoration: none; background: var(--field);
     border: 1px solid var(--rule); border-radius: var(--r-sm); padding: 8px; }
   .dl a:hover { border-color: var(--mat); color: var(--mat); }
+  .dl a:last-child:nth-child(odd) { grid-column: 1 / -1; }
+  /* a run without a model: only what it has (its drawings, if any) */
+  .nomodel-note { display: none; margin: 0; font-size: 12.5px; color: var(--graphite); }
+  aside.right > .nomodel-note + h2 { margin-top: 0; padding-top: 0; border-top: 0; }
+  aside.right.nomodel .nomodel-note { display: block; }
+  aside.right.nomodel .model-only, aside.right.nomodel h2:has(+ .pics:empty) { display: none; }
+  aside.right.nomodel:has(.pics:not(:empty)) .nomodel-note { display: none; }
+  aside.right.nomodel > h2:not(.model-only) { margin-top: 0; padding-top: 0; border-top: 0; }
   /* Bambu Studio slicer handoff */
   .bambu { background: var(--field); border: 1px solid var(--rule); border-radius: var(--r-md); padding: 10px 12px; font-size: 12.5px; }
   .bambu-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; margin-bottom: 8px; }
   .bambu-dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; margin-right: 5px; background: var(--warn); }
-  .bambu-dot.live { background: #009e3c; }
+  .bambu-dot.live { background: var(--ok); }
   .bambu select { width: 100%; background: #fff; color: var(--ink); border: 1px solid var(--rule); border-radius: var(--r-sm);
     padding: 6px 8px; font: inherit; font-size: 12.5px; }
   .bambu-meta { margin-top: 8px; color: var(--graphite); font-size: 12px; display: grid; gap: 4px; font-variant-numeric: tabular-nums; }
   .bambu-meta b { color: var(--ink); font-weight: 600; }
   .bambu-fit { display: flex; align-items: center; gap: 6px; margin-top: 4px; color: var(--ink); font-size: 12px; cursor: pointer; }
-  .bambu-fit input { width: auto; accent-color: #009e3c; margin: 0; }
+  .bambu-fit input { width: auto; accent-color: var(--mat); margin: 0; }
   .bambu-btns { display: flex; gap: 6px; margin-top: 9px; }
-  .bambu-go { flex: 1; background: #009e3c; color: #fff; font-size: 13px; padding: 8px 10px; }
-  .bambu-go:hover { background: #008231; }
+  .bambu-go { flex: 1; font-size: 13px; padding: 8px 10px; }
+  .bambu-note { color: var(--graphite); font-size: 11.5px; margin: -2px 0 8px; line-height: 1.4; }
   .bambu-mock { padding: 8px 10px; font-size: 12px; flex: none; }
   .bambu-msg { margin-top: 8px; padding: 7px 9px; border-radius: var(--r-sm); background: #fff; border: 1px solid var(--rule);
     font-size: 11.5px; color: var(--ink); line-height: 1.4; }
-  .bambu-msg.ok { border-color: rgba(0,158,60,.45); }
+  .bambu-msg.ok { border-color: rgba(31,138,91,.45); }
   .bambu-msg.err { border-color: rgba(198,47,58,.45); color: var(--bad); }
   .bambu-msg a { color: var(--mat); font-weight: 600; }
-  .badge { font-size: 11.5px; font-weight: 600; padding: 1px 8px; border-radius: 99px; margin-left: 8px; vertical-align: 1px;
+  .badge { white-space: nowrap; font-size: 11.5px; font-weight: 600; padding: 1px 8px; border-radius: 99px; margin-left: 8px; vertical-align: 1px;
     background: var(--field); }
   .badge.ok { color: var(--ok); }
   .badge.best_effort { color: var(--warn); }
@@ -225,7 +242,8 @@
   .links a:hover, .links button:hover { border-color: var(--mat); background: #fff; }
   .run .st { font-size: 11px; }
   .run .st.failed, .run .st.needs_input, .run .st.error { color: var(--bad); }
-  .run .st.running { color: var(--warn); }
+  .run .st.running, .run .st.waiting { color: var(--warn); }
+  .run .st.interrupted { color: var(--bad); }
 
   /* Gemini route + compare */
   .adv { margin-top: 16px; border-top: 1px solid var(--rule); padding-top: 12px; }
@@ -292,7 +310,7 @@
   .facebar button { padding: 5px 6px; font-size: 11.5px; }
   .facebar button.req::after { content: " *"; color: var(--warn); }
   .facebar button.has { border-color: var(--ok); }
-  .facebar button.on { border-color: var(--accent); color: var(--accent); }
+  .facebar button.on { background: var(--field); border-color: var(--cut); color: var(--cut); box-shadow: inset 0 0 0 1px var(--cut); font-weight: 600; }
   #faceinfo { font-size: 13px; color: var(--dim); }
   #faceinfo b { color: var(--text); }
   #faceinfo .links { margin-top: 6px; }
@@ -343,8 +361,11 @@
   .gen input { flex: 1; padding: 7px 9px; font-size: 12.5px; }
   .gen button { flex: none; font-size: 12.5px; padding: 7px 12px; }
   @media (max-width: 1100px) {
-    .app { grid-template-columns: 290px 1fr; grid-template-rows: auto 1fr auto; }
-    aside.right { grid-column: 1 / -1; border-left: 0; border-top: 1px solid var(--rule); max-height: 42vh; }
+    html, body { height: auto; }
+    .app { height: auto; grid-template-columns: 290px 1fr; grid-template-rows: auto minmax(480px, calc(100vh - 52px)) auto; }
+    aside.left { max-height: calc(100vh - 52px); }
+    aside.right { grid-column: 1 / -1; border-left: 0; border-top: 1px solid var(--rule); }
+    .title b { font-size: 19px; }
   }
   @media (max-width: 720px) {
     html, body { height: auto; }
@@ -356,6 +377,10 @@
     header { order: -2; }
     #dev { width: 100%; }
     .callout { grid-template-columns: 1fr; }
+    .runs { grid-template-columns: none; grid-auto-flow: column; grid-auto-columns: 30%; overflow-x: auto;
+      scroll-snap-type: x proximity; padding-bottom: 4px; }
+    .run { scroll-snap-align: start; }
+    .title b { font-size: 18px; }
   }
 </style>
 <script type="importmap">
@@ -372,7 +397,7 @@
 
   <aside class="left">
     <h2>Make something</h2>
-    <textarea id="desc" placeholder="a ceramic vase with a narrow neck" aria-label="Describe an object"></textarea>
+    <textarea id="desc" placeholder="Describe an object, e.g. a ceramic vase with a narrow neck" aria-label="Describe an object"></textarea>
     <div class="tools">
       <button type="button" class="ghost talk" id="talkDescribe" data-label="Speak"><span class="dot"></span><span class="lbl">Speak</span></button>
       <label class="photo" id="photoBox" title="Drop, paste or pick photos of your own object">
@@ -403,17 +428,19 @@
         <button class="ghost" id="gemRun" disabled title="Same F13 drawings, these pictures: a new variant of the open object">Run on this object</button>
       </div>
     </details>
-    <h2>Progress</h2>
-    <ul id="log"><li>Waiting for an idea.</li></ul>
+    <h2 id="progressHead" hidden>Progress</h2>
+    <ul id="log" hidden></ul>
     <h2>Recent</h2>
     <div class="runs" id="runs"></div>
   </aside>
 
   <main class="stage">
-    <canvas id="c"></canvas>
-    <div class="title" id="title"></div>
-    <div class="empty" id="empty">Pick a recent object or generate a new one.</div>
-    <div id="cmplabels"></div>
+    <div class="view">
+      <canvas id="c"></canvas>
+      <div class="title" id="title"></div>
+      <div class="empty" id="empty">Pick a recent object or generate a new one.</div>
+      <div id="cmplabels"></div>
+    </div>
     <section id="editor">
       <div class="edhead"><h3>Views on the cube</h3><span id="edmsg"></span><span class="grow"></span>
         <button class="ghost" id="edClose">Close</button></div>
@@ -456,17 +483,18 @@
   <div id="zoom" hidden><figure><img alt=""><figcaption></figcaption></figure></div>
 
   <aside class="right">
-    <h2>Layer</h2>
-    <div id="layer"><div id="layersvg"></div><div id="layerinfo">Hover the stack or drag Build.</div></div>
-    <h2>3D Print · Bambu Studio</h2>
-    <div class="bambu" id="bambu"><div class="gemhint">Pick an object to send to Bambu Studio.</div></div>
-    <h2>Download</h2>
-    <div class="dl" id="dl"></div>
+    <p class="nomodel-note">This run has no model, so there is nothing to slice, print or download.</p>
+    <h2 class="model-only">Layer</h2>
+    <div class="model-only" id="layer"><div id="layersvg"></div><div id="layerinfo">Hover the stack or drag Build.</div></div>
+    <h2 class="model-only">3D Print · Bambu Studio</h2>
+    <div class="bambu model-only" id="bambu"><div class="gemhint">Pick an object to send to Bambu Studio.</div></div>
+    <h2 class="model-only">Download</h2>
+    <div class="dl model-only" id="dl"></div>
     <h2>Espresso drew</h2>
     <div class="pics" id="pics"></div>
     <button class="ghost" id="editBtn" hidden>Edit views and parts</button>
-    <h2>Compare routes</h2>
-    <div id="cmp"><div class="gemhint">Pick an object.</div></div>
+    <h2 class="model-only">Compare routes</h2>
+    <div class="model-only" id="cmp"><div class="gemhint">Pick an object.</div></div>
     <div id="meta"></div>
   </aside>
 </div>
