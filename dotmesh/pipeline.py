@@ -765,6 +765,7 @@ class FaceEdit:
     svg: str
     drop: list[str] = field(default_factory=list)
     source: str = ""  # where the drawing came from, for the record
+    rotate: int = 0   # clockwise degrees, a quarter turn at a time, as the drawing is seen on the face
 
 
 def _flip(sil: silhouette.Silhouette, how: str | None) -> silhouette.Silhouette:
@@ -849,6 +850,7 @@ def rebuild(parent_id: str, faces: list[FaceEdit], *, run_dir: Path | None = Non
             per_face = []
             for fe in group:
                 svg, removed = silhouette.remove_parts(fe.svg, set(fe.drop))
+                svg = silhouette.rotate_svg(svg, fe.rotate)  # turned as on the face, before its mirror
                 stem = f"{fe.face}_edited"
                 (rd / "views" / f"{stem}.svg").write_text(svg)
                 (rd / "views" / f"{stem}_source.svg").write_text(fe.svg)
@@ -858,7 +860,7 @@ def rebuild(parent_id: str, faces: list[FaceEdit], *, run_dir: Path | None = Non
                     raise ValueError(f"the {fe.face} face's drawing has nothing left to build from")
                 sil.dropped = removed  # the user's removals: a removed rim oval squares the rim
                 per_face.append(_flip(sil, FACES[fe.face][1]))
-                result["faces"][fe.face] = {"view": view, "source": fe.source, "drop": fe.drop,
+                result["faces"][fe.face] = {"view": view, "source": fe.source, "drop": fe.drop, "rotate": fe.rotate,
                                             "source_svg": f"views/{stem}_source.svg", "removed": removed}
                 r.status("draw", f"{view} view from the {fe.face} face"
                          + (f", without {', '.join(removed)}" if removed else ""))

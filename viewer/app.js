@@ -937,7 +937,7 @@ $("talkChange").onclick = () => toggleTalk($("talkChange"), "change");
 const FACES = ["right", "left", "top", "bottom", "front", "back"];
 const FACE_VIEW = { front: "front", back: "front", right: "side", left: "side", top: "top", bottom: "top" };
 const OPP = { front: "back", back: "front", right: "left", left: "right", top: "bottom", bottom: "top" };
-const ed = { run: null, drawings: [], faces: {}, selFace: "front", sel: null, imgCache: new Map(), need: [] };
+const ed = { run: null, drawings: [], faces: {}, rot: {}, selFace: "front", sel: null, imgCache: new Map(), need: [] };
 
 const cubeCanvas = $("cube");
 const cubeRenderer = new THREE.WebGLRenderer({ canvas: cubeCanvas, antialias: true, alpha: true });
@@ -1017,8 +1017,14 @@ async function faceTexture(face) {
   if (d) {
     try {
       const img = await drawingImage(d);
-      const k = Math.min(440 / img.width, 400 / img.height);
-      g.drawImage(img, (512 - img.width * k) / 2, 76 + (400 - img.height * k) / 2, img.width * k, img.height * k);
+      const turn = ed.rot[face] || 0; // clockwise, a quarter turn at a time
+      const [iw, ih] = turn % 180 ? [img.height, img.width] : [img.width, img.height];
+      const k = Math.min(440 / iw, 400 / ih);
+      g.save();
+      g.translate(256, 276); // the middle of the drawing's box below the face's name
+      g.rotate(turn * Math.PI / 180);
+      g.drawImage(img, -img.width * k / 2, -img.height * k / 2, img.width * k, img.height * k);
+      g.restore();
     } catch { /* a broken drawing leaves the face white */ }
   }
   g.font = "600 40px Archivo, system-ui, sans-serif";
@@ -1029,7 +1035,7 @@ async function faceTexture(face) {
     g.fillText(ed.need.includes(face) || ed.need.includes(OPP[face]) ? "needs a drawing" : "empty", 24, 280);
   }
   if (face === ed.selFace) {
-    g.strokeStyle = "#e0241b"; g.lineWidth = 22; // laser-cut red, as for the layer in hand g.strokeRect(11, 11, 490, 490);
+    g.strokeStyle = "#e0241b"; g.lineWidth = 22; g.strokeRect(11, 11, 490, 490); // laser-cut red, as for the layer in hand
   }
   const t = new THREE.CanvasTexture(c);
   t.colorSpace = THREE.SRGBColorSpace;
@@ -1056,6 +1062,7 @@ async function openEditor() {
   ed.run = state.id;
   ed.drawings = data.drawings.map((d, i) => ({ ...d, text: texts[i], original: texts[i], drop: new Set(d.drop), rev: 0, edited: false }));
   ed.faces = { ...data.faces };
+  ed.rot = { ...(data.rotations || {}) }; // face -> clockwise degrees
   ed.need = requiredFaces(data.symmetry, data.appendage);
   ed.symmetry = data.symmetry;
   ed.selFace = "front";
@@ -1089,18 +1096,23 @@ function edMsg(t, err = false) { $("edmsg").innerHTML = t; $("edmsg").className 
 function renderEditor() {
   $("facebar").innerHTML = ["front", "right", "top", "back", "left", "bottom"].map((f) =>
     `<button class="ghost${ed.faces[f] ? " has" : ""}${f === ed.selFace ? " on" : ""}${ed.need.includes(f) ? " req" : ""}" data-face="${f}">${f}` +
+    (ed.faces[f] && ed.rot[f] ? `<small class="turn"> ⟳${ed.rot[f]}°</small>` : "") +
     (ed.faces[f] ? `<span class="fx" data-clear="${f}" title="Remove the drawing from the ${f} face">×</span>` : "") + `</button>`).join("");
   const d = ed.drawings.find((x) => x.src === ed.faces[ed.selFace]);
   $("faceinfo").innerHTML = `<div><b>${ed.selFace}</b> face → the ${FACE_VIEW[ed.selFace]} view` +
     (["back", "left", "bottom"].includes(ed.selFace) ? ` (mirrored onto it)` : "") + `</div>` +
     `<div>${d ? `Drawing: <b>${esc(d.label)}</b>${d.edited ? " (source edited)" : ""}` : "No drawing on this face."}</div>` +
+    (d ? `<div class="turnbar"><button data-act="rotl" title="Turn the drawing on this face a quarter turn to the left">⟲ Turn left</button>` +
+      `<button data-act="rotr" title="Turn the drawing on this face a quarter turn to the right">⟳ Turn right</button>` +
+      `<span>${ed.rot[ed.selFace] ? `turned ${ed.rot[ed.selFace]}° clockwise` : "as drawn"}</span>` +
+      (ed.rot[ed.selFace] ? `<button data-act="rot0">Reset</button>` : "") + `</div>` : "") +
     `<div class="links">${d ? `<button data-act="clear">Clear this face</button><button data-act="all">Copy to every face</button>` : ""}` +
     (Object.keys(ed.faces).length ? `<button data-act="clearall">Clear all faces</button>` : "") +
     (ed.faces[OPP[ed.selFace]] && ed.faces[OPP[ed.selFace]] !== ed.faces[ed.selFace]
       ? `<button data-act="copyopp">Copy the ${OPP[ed.selFace]} face's drawing here</button>` : "") + `</div>` +
     `<div class="gen"><input id="genNote" placeholder="optional note for Gemini, e.g. show all three legs" value="${esc(ed.note || "")}">` +
     `<button data-act="gen"${ed.genBusy ? " disabled" : ""}>${ed.genBusy ? `Generating the ${esc(ed.genBusy)} face…` : `Generate the ${ed.selFace} face with Gemini`}</button></div>` +
-    `<div style="margin-top:8px">Drag the cube to turn it; click a face to pick it, right-click a face to empty it. Back, left and bottom are mirrored onto front, right and top. ` +
+    `<div style="margin-top:8px">Drag the cube to turn it; click a face to pick it, right-click a face to empty it. Turn a face's drawing with ⟲ and ⟳ when it lies on its side. Back, left and bottom are mirrored onto front, right and top. ` +
     `A face and its opposite can both have a drawing: the solid keeps only what both show. The same drawing can sit on any number of faces.</div>`;
   $("selFaceName").textContent = ed.selFace;
   $("drawings").innerHTML = ed.drawings.map((x) => {
@@ -1147,17 +1159,20 @@ $("editBtn").onclick = openEditor;
 $("edClose").onclick = () => document.body.classList.remove("editing");
 $("facebar").onclick = (e) => {
   const clear = e.target.closest("[data-clear]")?.dataset.clear;
-  if (clear) { delete ed.faces[clear]; renderEditor(); return; }
+  if (clear) { delete ed.faces[clear]; delete ed.rot[clear]; renderEditor(); return; }
   const f = e.target.closest("button[data-face]")?.dataset.face;
   if (f) { ed.selFace = f; if (ed.faces[f]) ed.sel = ed.faces[f]; aimCube(f); renderEditor(); }
 };
 $("faceinfo").addEventListener("input", (e) => { if (e.target.id === "genNote") ed.note = e.target.value; });
 $("faceinfo").onclick = (e) => {
   const act = e.target.closest("button[data-act]")?.dataset.act;
-  if (act === "clear") delete ed.faces[ed.selFace];
-  if (act === "clearall") ed.faces = {};
-  if (act === "copyopp") ed.faces[ed.selFace] = ed.faces[OPP[ed.selFace]];
-  if (act === "all") for (const f of FACES) ed.faces[f] = ed.faces[ed.selFace];
+  const f0 = ed.selFace;
+  if (act === "rotl" || act === "rotr") ed.rot[f0] = ((ed.rot[f0] || 0) + (act === "rotr" ? 90 : 270)) % 360;
+  if (act === "rot0") delete ed.rot[f0];
+  if (act === "clear") { delete ed.faces[f0]; delete ed.rot[f0]; }
+  if (act === "clearall") { ed.faces = {}; ed.rot = {}; }
+  if (act === "copyopp") { ed.faces[f0] = ed.faces[OPP[f0]]; ed.rot[f0] = ed.rot[OPP[f0]] || 0; }
+  if (act === "all") for (const f of FACES) { ed.faces[f] = ed.faces[f0]; ed.rot[f] = ed.rot[f0] || 0; }
   if (act === "gen") { generateFace(ed.selFace); return; }
   if (act) renderEditor();
 };
@@ -1176,6 +1191,7 @@ async function generateFace(face) {
     const text = await (await fetch(j.url)).text();
     ed.drawings.push({ ...j, text, original: text, drop: new Set(j.drop), rev: 0, edited: false });
     ed.faces[face] = j.src;
+    delete ed.rot[face];
     if (ed.selFace === face) ed.sel = j.src;
     if (j.picture) { ed.pictures.push(j.picture); renderPics(); }
     edMsg(`New ${face} face drawn and traced: it is on the ${face} face now. Remove parts below if needed, then rebuild.`);
@@ -1188,11 +1204,12 @@ async function generateFace(face) {
 }
 $("drawings").onclick = (e) => {
   const unface = e.target.closest("[data-unface]")?.dataset.unface;
-  if (unface) { delete ed.faces[unface]; renderEditor(); return; }
+  if (unface) { delete ed.faces[unface]; delete ed.rot[unface]; renderEditor(); return; }
   const src = e.target.closest(".dcard")?.dataset.src;
   if (!src) return;
   if (ed.faces[ed.selFace] === src) delete ed.faces[ed.selFace]; // clicked again: off this face
   else ed.faces[ed.selFace] = src; // any drawing on any face, as many faces as wanted
+  delete ed.rot[ed.selFace];
   ed.sel = src;
   renderEditor();
 };
@@ -1236,6 +1253,7 @@ cubeCanvas.addEventListener("contextmenu", (e) => {
   if (!f) return;
   e.preventDefault();
   delete ed.faces[f];
+  delete ed.rot[f];
   ed.selFace = f;
   edMsg(`Removed the drawing from the ${f} face.`);
   renderEditor();
@@ -1260,7 +1278,8 @@ cubeCanvas.addEventListener("pointerup", (e) => {
 $("rebuild").onclick = async () => {
   const faces = Object.entries(ed.faces).map(([face, src]) => {
     const d = ed.drawings.find((x) => x.src === src);
-    return d.edited ? { face, svg: d.text, drop: [...d.drop] } : { face, src, drop: [...d.drop] };
+    const rotate = ed.rot[face] || 0;
+    return d.edited ? { face, svg: d.text, drop: [...d.drop], rotate } : { face, src, drop: [...d.drop], rotate };
   });
   $("rebuild").disabled = true;
   try {

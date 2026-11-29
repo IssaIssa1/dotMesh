@@ -581,3 +581,8 @@ def test_rebuild_from_the_view_cube(tmp_path, monkeypatch):
     assert [fe.face for fe in both["front"]] == ["back", "front"]  # opposite faces combine
     with pytest.raises(ValueError, match="needs a drawing on the top"):
         pipeline.faces_by_view(spec, faces[:1])
+
+    # a face's drawing turned a quarter turn on the cube: the view the solid gets is turned too
+    turned = silhouette.extract(silhouette.rotate_svg(top, 90))
+    assert turned.aspect == pytest.approx(1 / silhouette.extract(top).aspect, rel=0.02)
+    assert pipeline.FaceEdit("top", top, rotate=270).rotate == 270

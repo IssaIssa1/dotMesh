@@ -343,9 +343,12 @@ async def run_drawings(run_id: str):
     for g in _jsonl(d / "faces_generated.jsonl"):  # faces generated in the editor
         add(run_id, g["svg"], g["view"], g["label"])
     faces: dict[str, str] = {}
+    rotations: dict[str, int] = {}  # a face whose drawing the user turned
     if res.get("faces"):
         for face, info in res["faces"].items():
             faces[face] = add(run_id, info["source_svg"], info["view"], f"your edit ({face} face)", info.get("drop"))
+            if info.get("rotate"):
+                rotations[face] = info["rotate"]
     else:
         for view, info in (res.get("views") or {}).items():
             faces[FACE_OF_VIEW[view]] = add(run_id, info["svg"], view, f"{view} · used")
@@ -358,7 +361,7 @@ async def run_drawings(run_id: str):
     for g in _jsonl(d / "faces_generated.jsonl"):
         pictures.append({"label": g["label"], "url": f"/runs/{run_id}/{g['picture']}"})
     spec = res.get("spec") or {}
-    return {"run": run_id, "symmetry": spec.get("symmetry"), "appendage": spec.get("appendage"),
+    return {"run": run_id, "symmetry": spec.get("symmetry"), "appendage": spec.get("appendage"), "rotations": rotations,
             "drawings": items, "faces": faces, "pictures": pictures}
 
 
@@ -417,6 +420,7 @@ class FaceIn(BaseModel):
     src: str | None = None             # a drawing of the run, as listed by /drawings
     svg: str | None = Field(default=None, max_length=4_000_000)  # or the SVG text, edited
     drop: list[str] = Field(default_factory=list, max_length=500)  # component ids to remove
+    rotate: Literal[0, 90, 180, 270] = 0  # clockwise, as the drawing is seen on the face
 
 
 class RebuildRequest(BaseModel):
@@ -432,7 +436,7 @@ async def rebuild_run(run_id: str, req: RebuildRequest):
     for f in req.faces:
         if not f.svg and not f.src:
             raise HTTPException(400, f"the {f.face} face has no drawing")
-        faces.append(FaceEdit(f.face, f.svg or _svg_src(f.src), f.drop, f.src or "edited SVG"))
+        faces.append(FaceEdit(f.face, f.svg or _svg_src(f.src), f.drop, f.src or "edited SVG", f.rotate))
     spec = ShapeSpec(**json.loads((d / "spec.json").read_text()))
     try:
         faces_by_view(spec, faces)
