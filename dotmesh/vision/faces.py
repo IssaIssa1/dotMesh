@@ -158,6 +158,8 @@ def debug_png(d: Drawing) -> bytes:
             continue
         pts = [tuple(p) for p in np.asarray(f.polygon.exterior.coords)]
         draw.polygon(pts, fill=f.fill or "#cccccc", outline="#d0021b")
+        for ring in f.polygon.interiors:  # a face's holes (a handle's opening) stay open
+            draw.polygon([tuple(p) for p in np.asarray(ring.coords)], fill="white", outline="#d0021b")
         c = f.polygon.representative_point()
         draw.text((c.x, c.y), f"{f.id} {f.label}", fill="#000")
     buf = io.BytesIO()

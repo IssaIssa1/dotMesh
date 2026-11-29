@@ -12,11 +12,13 @@ from .parts import Built
 # 26 directions: a triangle's surface is its piece plus the nearest of these to its normal
 _DIRS = np.array([(x, y, z) for x in (-1, 0, 1) for y in (-1, 0, 1) for z in (-1, 0, 1) if (x, y, z) != (0, 0, 0)], float)
 _DIRS /= np.linalg.norm(_DIRS, axis=1, keepdims=True)
+OPENING_ID = 100000  # surface ids from here up are see-through openings (holes)
 
 
 def zbuffer(tris: np.ndarray, values: np.ndarray, cam: Camera, size: tuple[int, int],
-            frame_scale: float = 1.0) -> np.ndarray:
-    """(h, w) int32 of `values` of the nearest triangle per pixel, -1 for background.
+            frame_scale: float = 1.0, with_depth: bool = False):
+    """(h, w) int32 of `values` of the nearest triangle per pixel, -1 for background, and
+    with `with_depth` the depth per pixel too (inf for background).
     `frame_scale`: render at a different resolution than the camera was fitted at."""
     w, h = size
     uv, z = cam.project(tris.reshape(-1, 3))
@@ -44,7 +46,7 @@ def zbuffer(tris: np.ndarray, values: np.ndarray, cam: Camera, size: tuple[int, 
         nearer = inside & (zz < sub_d)
         sub_d[nearer] = zz[nearer]
         out[y0[i]:y1[i], x0[i]:x1[i]][nearer] = values[i]
-    return out
+    return (out, depth) if with_depth else out
 
 
 def _all(b: Built) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -56,7 +58,7 @@ def _all(b: Built) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     for k, (t, lab) in enumerate(b.extra):
         tris.append(t)
         labs.append(np.full(len(t), b.labels.index(lab), np.int32))
-        surf.append(np.full(len(t), 100000 + k, np.int32))
+        surf.append(np.full(len(t), OPENING_ID + k, np.int32))
     return np.concatenate(tris), np.concatenate(labs), np.concatenate(surf)
 
 

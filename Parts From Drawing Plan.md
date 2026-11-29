@@ -85,7 +85,26 @@ Learned on the way:
 - Only faces F13 labels as plates become plates: thin fins that F13 folded into an
   "inner wall" face are missed.
 
-Next: step 7 (F13 round trip), step 8 (pipeline), step 9 (real runs, two tests).
+Step 7 (`dotmesh/roundtrip.py`): the model is rendered from the first drawing's camera as
+a plain grey product shot and sent back to F13 with the same words and labels. Three
+calls on the tote, about 9 s each:
+
+| F13's drawing of | object IoU | edge distance | lost holes | result |
+|---|---|---|---|---|
+| fitted model, run 1 | 0.85 | 5.0 px | none | pass |
+| fitted model, run 2 | 0.83 | 5.9 px | none | pass |
+| a filled block (deliberately wrong) | 0.83 | 15.1 px | handle cutout | fail |
+
+- F13 renames and regroups faces on every call ("partition" came back as "divider", then
+  "compartment wall"), so the check is geometric: face-boundary distance and holes. Labels
+  are matched by overlap for the report only.
+- Object IoU does not separate good from bad (bounding-box alignment makes any tote-sized
+  shape score about 0.83); edges and holes do. Thresholds: edges <= 8 px, no lost hole,
+  object IoU >= 0.80.
+- A hole may come back as its own face (what is seen through it) or as a gap in the face
+  around it; both count as kept.
+
+Next: step 8 (pipeline), step 9 (real runs, two tests).
 
 ## Risks
 

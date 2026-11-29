@@ -92,7 +92,7 @@ class Box:
         return c[[0, 1, 5, 4]]
 
 
-TRAY_WORDS = ("wall", "floor", "base", "rim", "side", "bottom", "edge")
+TRAY_WORDS = ("wall", "floor", "base", "rim", "side", "bottom", "edge", "body", "shell", "tub", "basin")
 
 
 def tray_labels(d: Drawing) -> list[str]:
