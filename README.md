@@ -25,7 +25,7 @@ side each shows (or leave it to the planner).
 
 Each run writes `runs/<id>/`: `spec.json` and `plan.json` (the plan; the built size is in `result.json`),
 the drawings in `views/`, `masks/`, `mesh.stl`, `mesh.glb`, `slices/` (one SVG per layer plus
-`manifest.json`), `report.md`, `calls.jsonl` (Espresso) and `llm.jsonl` (Gemini, with times),
+`manifest.json`), `report.pdf` (the report with the drawings, a stacked view of the slices, the area profile and sample layers), `report.md`, `calls.jsonl` (Espresso) and `llm.jsonl` (Gemini, with times),
 plus `reference_image.jpg` (`_2`, `_3`) for each photo.
 
 ## From a photo

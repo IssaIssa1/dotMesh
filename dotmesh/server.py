@@ -16,7 +16,7 @@ from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, model_validator
 
-from . import gemini_route
+from . import gemini_route, report_pdf
 from .config import ROOT, get_settings
 from .espresso import reference_image
 from .espresso import prompts as esp_prompts
@@ -490,12 +490,25 @@ async def slices_zip(run_id: str, variant: str | None = None):
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
         for f in sorted((d / "slices").glob("*")):
             z.write(f, f"slices/{f.name}")
-        for name in ("mesh.stl", "spec.json", "report.md", "sections.json", "variant.json"):
+        for name in ("mesh.stl", "spec.json", "report.pdf", "report.md", "sections.json", "variant.json"):
             if (d / name).exists():
                 z.write(d / name, name)
     buf.seek(0)
     return StreamingResponse(buf, media_type="application/zip",
                              headers={"Content-Disposition": f'attachment; filename="{run_id}.zip"'})
+
+
+@app.get("/api/runs/{run_id}/report.pdf")
+async def report(run_id: str):
+    """The run's PDF report; written on first ask for runs made before there was one."""
+    d = _run_dir(run_id)
+    pdf = d / "report.pdf"
+    if not pdf.exists():
+        res = json.loads((d / "result.json").read_text()) if (d / "result.json").exists() else {}
+        if res.get("status") not in ("ok", "best_effort"):
+            raise HTTPException(404, "this run has no report")
+        await asyncio.to_thread(report_pdf.write_pdf, d, res)
+    return FileResponse(pdf, media_type="application/pdf", filename=f"{run_id}-report.pdf")
 
 
 app.mount("/runs", StaticFiles(directory=settings.runs_dir), name="runs")

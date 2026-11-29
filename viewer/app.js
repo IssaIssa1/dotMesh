@@ -278,7 +278,7 @@ function renderDownloads() {
   $("dl").innerHTML = [
     [`${base}/mesh.stl`, "STL (print)"], [`${base}/mesh.glb`, "GLB (3D)"],
     [`/api/runs/${id}/slices.zip${vid ? `?variant=${encodeURIComponent(vid)}` : ""}`, "Slices ZIP"],
-    vid ? [`${base}/sections.json`, "Sections"] : [`/runs/${id}/report.md`, "Report"],
+    vid ? [`${base}/sections.json`, "Sections"] : [`/api/runs/${id}/report.pdf`, "Report (PDF)"],
   ].map(([h, t]) => `<a href="${h}" download>${t}</a>`).join("");
 }
 

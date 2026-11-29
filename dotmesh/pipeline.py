@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import re
 import time
 from dataclasses import dataclass, field
@@ -15,7 +16,7 @@ from typing import Callable
 import numpy as np
 from PIL import Image
 
-from . import gemini_route, parts_route
+from . import gemini_route, parts_route, report_pdf
 from .config import Settings, get_settings
 from .espresso import prompts as esp_prompts
 from .espresso.client import EspressoClient, EspressoError, ImageRejected, KeyExpired, UnsupportedRequest
@@ -25,6 +26,8 @@ from .llm.gemini import get_llm
 from .llm.views import ViewGenerator
 from .spec import Question, ShapeSpec, default_layer_height
 from .vision import silhouette
+
+log = logging.getLogger(__name__)
 
 SUPPORTED = {"axisymmetric", "prismatic", "radial", "mirror", "free"}
 RIM_PART = re.compile(r"\b(opening|interior|inside|rim|mouth)\b", re.I)
@@ -960,3 +963,7 @@ def _write_report(rd: Path, res: dict) -> None:
     if res["notes"] or res["best_effort"]:
         lines += ["## Notes", ""] + [f"- {n}" for n in res["notes"] + res["best_effort"]]
     (rd / "report.md").write_text("\n".join(lines) + "\n")
+    try:
+        report_pdf.write_pdf(rd, res)
+    except Exception as e:  # noqa: BLE001 - the PDF is a view of the run; never fail the run over it
+        log.warning("report.pdf not written for %s: %s", rd.name, e)
