@@ -261,7 +261,10 @@ function renderPanels(res) {
   });
   figs.push(...Object.entries(res.views).map(([v, info]) =>
     `<figure><img src="/runs/${res.id}/${info.png}" alt="${v} view"><figcaption>${v} view (${info.from_image ? "traced from your photo, " : ""}used for the shape)</figcaption></figure>`));
-  if (res.reference) figs.push(`<figure><img src="/runs/${res.id}/${res.reference}" alt="reference"><figcaption>${res.reference_image ? "Espresso's labelled drawing of your photo" : "reference picture"}</figcaption></figure>`);
+  const fromParts = res.volume?.method?.startsWith("parts");
+  if (res.reference) figs.push(`<figure><img src="/runs/${res.id}/${res.reference}" alt="reference"><figcaption>${res.reference_image ? `Espresso's labelled drawing of your photo${fromParts ? " (the shape is built from it)" : ""}` : "reference picture"}</figcaption></figure>`);
+  const rt = res.volume?.files?.round_trip;
+  if (rt) figs.push(`<figure><img src="/runs/${res.id}/${rt}" alt="Espresso's drawing of the 3D model"><figcaption>Espresso's drawing of the 3D model: it should match the one of your photo</figcaption></figure>`);
   $("pics").innerHTML = figs.join("");
 }
 
@@ -772,9 +775,12 @@ function renderDev(data) {
       (f.response ? `<a href="/runs/${run}/${f.response}" target="_blank">response JSON</a>` : "") +
       `<button data-copy="prompt" data-i="${n}">copy prompt</button><button data-copy="curl" data-i="${n}">copy curl</button></div>`;
     const req = c.request ? `<details data-id="${c.id}"${state.devOpen.has(c.id) ? " open" : ""}><summary>request body</summary><pre>${esc(JSON.stringify(c.request, null, 1))}</pre></details>` : "";
-    const unchecked = !ev && c.state === "done" && c.tag && !c.tag.startsWith("reference")
+    const fromParts = state.res?.volume?.method?.startsWith("parts");
+    const unchecked = c.tag?.startsWith("round trip")
+      ? `<div class="kv">Espresso's drawing of the 3D model, compared with its drawing of your photo (gate G15).</div>`
+      : !ev && c.state === "done" && c.tag && !c.tag.startsWith("reference")
       ? `<div class="kv">Not checked: another wording for this view was accepted first.</div>`
-      : c.tag?.startsWith("reference") ? `<div class="kv">Shown in the viewer only; never used for the shape.</div>` : "";
+      : c.tag?.startsWith("reference") ? `<div class="kv">${fromParts ? "The shape was built from this drawing: parts fitted to its faces." : "Shown in the viewer only; never used for the shape."}</div>` : "";
     const out = thumbs || gates ? `<div class="callout"><div class="thumbs">${thumbs}</div><div>${gates}${verdict}${unchecked}${parts}${meta}${retries}</div></div>` : `${unchecked}${meta}${retries}`;
     return `<article class="${cls}">${head}${prompt}${out}${error}${req}${links}</article>`;
   }).join("");

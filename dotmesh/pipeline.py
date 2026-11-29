@@ -14,7 +14,7 @@ from typing import Callable
 
 from PIL import Image
 
-from . import gemini_route
+from . import gemini_route, parts_route
 from .config import Settings, get_settings
 from .espresso import prompts as esp_prompts
 from .espresso.client import EspressoClient, EspressoError, ImageRejected, KeyExpired, UnsupportedRequest
@@ -414,17 +414,24 @@ async def run(description: str, *, spec: ShapeSpec | None = None, height_mm: flo
               emit: Callable[[str, str], None] | None = None,
               image: ReferenceImage | None = None, images: list[ReferenceImage] | None = None,
               image_views: list[str | None] | None = None, reference: bool = True,
-              gemini_inputs: list[str] | None = None, choose: bool = False) -> dict:
+              gemini_inputs: list[str] | None = None, choose: bool = False, route: str = "auto") -> dict:
     """`images` are reference photos of the user's own object (`image`: one photo): the
     planner sees them, each view a photo shows straight on is drawn from it first, and the
     viewer gets a labelled drawing of the first. `image_views`: the view the user says each
     photo shows (None: the planner decides). The description may then be empty.
     `reference`: also draw a picture for the viewer (the command line has no use for it).
 
+    `route`: with a photo, "auto" first builds mirror, free and prismatic objects from parts fitted to
+    Espresso's labelled drawing of the photo (parts_route.py) and draws the views only if
+    that fails; "parts" tries that for any object and fails rather than fall back; "views"
+    never tries it.
+
     `gemini_inputs` (a list, possibly empty) also builds the object the Gemini way once the
     F13 solid is done, from those pictures (see gemini_route.py), for comparison.
     `choose` pauses the run after the drawings (stage "choose") until the user picks one
     drawing per view through submit_choice(); otherwise the usable drawings are used."""
+    if route not in ("auto", "parts", "views"):
+        raise ValueError(f"route {route!r}: choose auto, parts or views")
     images = list(images or ([image] if image is not None else []))
     image_views = list(image_views or [])[:len(images)]
     image_views += [None] * (len(images) - len(image_views))
@@ -489,7 +496,8 @@ async def run(description: str, *, spec: ShapeSpec | None = None, height_mm: flo
         if not description:  # photo only: name the run after what the planner saw
             description = r.description = result["description"] = spec.object_phrase
         r.status("plan", f"{spec.symmetry}: {spec.object_phrase}")
-        for k, v in enumerate(pv):
+        try_parts = bool(images) and (route == "parts" or (route == "auto" and spec.symmetry in ("mirror", "free", "prismatic")))
+        for k, v in enumerate(pv if not try_parts else []):  # the parts route says what it does itself
             which = "your photo" if len(pv) == 1 else f"photo {k + 1}"
             r.status("plan", f"{which} shows the {v} view: that view is drawn from it first" if v else
                      f"{which} is not a straight-on view of a needed side: it shapes the plan, "
@@ -513,23 +521,45 @@ async def run(description: str, *, spec: ShapeSpec | None = None, height_mm: flo
             except EspressoError:
                 return None
 
-        sources = {v: _sources(spec, v, [(k, images[k]) for k, p in enumerate(pv) if p == v]) for v in spec.views}
-        outcomes = await asyncio.gather(*(_draw_view(r, esp, llm, spec, v, sources[v]) for v in spec.views))
+        # 2b. parts from Espresso's labelled drawing of the photo; the views only if that fails
+        built_from_parts = None
+        parts_notes: list[str] = []
+        if try_parts:
+            try:
+                pr = await parts_route.build(esp, spec, images[0], rd, r.status)
+            except KeyExpired:
+                raise
+            except Exception as e:  # noqa: BLE001 - the views route still works
+                pr = parts_route.PartsResult(None, failed=f"{type(e).__name__}: {e}")
+            if pr.solid is not None:
+                built_from_parts = pr
+                result["reference"] = "views/reference.svg"
+            else:
+                if route == "parts":
+                    raise RuntimeError(f"parts from the labelled drawing failed: {pr.failed}")
+                r.status("parts", f"not built from parts: {pr.failed}; drawing the views instead")
+                parts_notes.append(f"parts from Espresso's labelled drawing tried and dropped: {pr.failed}")
+                if pr.volume:
+                    result["parts_attempt"] = pr.volume
+        views = [] if built_from_parts else spec.views
+
+        sources = {v: _sources(spec, v, [(k, images[k]) for k, p in enumerate(pv) if p == v]) for v in views}
+        outcomes = await asyncio.gather(*(_draw_view(r, esp, llm, spec, v, sources[v]) for v in views))
         # started only now so it never takes a request slot from a view; never blocks the solid
         ref_task = asyncio.create_task(reference_picture()) if reference else None
-        tried = {v: t for v, (_, t, _) in zip(spec.views, outcomes)}
-        accepted = {v: c for v, (c, _, _) in zip(spec.views, outcomes) if c is not None}
-        next_src = {v: n for v, (_, _, n) in zip(spec.views, outcomes)}
+        tried = {v: t for v, (_, t, _) in zip(views, outcomes)}
+        accepted = {v: c for v, (c, _, _) in zip(views, outcomes) if c is not None}
+        next_src = {v: n for v, (_, _, n) in zip(views, outcomes)}
         best_effort: list[str] = []
 
         # which views the solid can do without: one of a hull object's three
-        hull_object = spec.symmetry in ("mirror", "free")
-        can_stand_in = hull_object and set(spec.views) == set(hull.VIEWS)
+        hull_object = spec.symmetry in ("mirror", "free") and not built_from_parts
+        can_stand_in = hull_object and set(views) == set(hull.VIEWS)
 
         # 5b. the web app pauses: the user picks, view by view, the drawing the solid is built from
         by_user = False
-        if choose:
-            blank = [v for v in spec.views if next_src[v] >= len(sources[v])
+        if choose and views:
+            blank = [v for v in views if next_src[v] >= len(sources[v])
                      and not any(c.sil is not None and c.sil.mask.size > 4 for c in tried[v])]
             if blank and not (can_stand_in and len(blank) == 1):
                 raise ViewsUnavailable(_missing_message(spec, blank, tried), blank)
@@ -545,7 +575,7 @@ async def run(description: str, *, spec: ShapeSpec | None = None, height_mm: flo
                  "svg": c.svg_file, "png": c.png_file, "gates": c.gates, "usable": c.usable,
                  "accepted": c is accepted.get(v)} for c in t] for v, t in tried.items()}
 
-        missing = [v for v in spec.views if v not in accepted]
+        missing = [v for v in views if v not in accepted]
         if missing and not (can_stand_in and len(missing) == 1):
             raise ViewsUnavailable(_missing_message(spec, missing, tried), missing)
         for v in missing:
@@ -586,7 +616,13 @@ async def run(description: str, *, spec: ShapeSpec | None = None, height_mm: flo
 
         # 6. volume, 7. mesh, 8. slices: CPU work, in a thread so the server keeps answering
         r.status("volume", "building the solid")
-        solid, notes, volume, more = await asyncio.to_thread(_volume, spec, accepted, rd)
+        if built_from_parts:
+            solid, notes, volume, more = (built_from_parts.solid, list(built_from_parts.solid.notes),
+                                          built_from_parts.volume, [])
+            spec.bbox_mm.W, spec.bbox_mm.D, spec.bbox_mm.H = built_from_parts.bbox_mm
+        else:
+            solid, notes, volume, more = await asyncio.to_thread(_volume, spec, accepted, rd)
+        notes = parts_notes + notes
         best_effort += more
         for v, c in accepted.items():
             if c.soft_failures:
@@ -613,7 +649,7 @@ async def run(description: str, *, spec: ShapeSpec | None = None, height_mm: flo
             "views": {v: {"svg": c.svg_file, "png": c.png_file, "prompt": c.prompt, "gates": c.gates,
                           "from_image": c.from_image} for v, c in accepted.items()},
             "stood_in": missing,
-            "reference": None,
+            "reference": result.get("reference"),  # set already when the parts route drew it
             "mesh": mesh,
             "volume": volume or None,
             "slices": {"dir": "slices", "manifest": "slices/manifest.json",
@@ -710,6 +746,11 @@ def _write_report(rd: Path, res: dict) -> None:
             detail = ", ".join(f"{k}={val}" for k, val in cv.items() if k != "pass")
             lines.append(f"| cross-view | {'yes' if cv['pass'] else 'NO'} | {detail} |")
         lines.append("")
+        files = vol.get("files") or {}
+        for key, title in (("fit", "The fitted parts with Espresso's face outlines"),
+                           ("round_trip", "Espresso's drawing of the 3D model")):
+            if key in files:
+                lines += [f"### {title}", "", f"![{key}]({files[key]})", ""]
     m = res["mesh"]
     lines += ["## Mesh", "", f"- Watertight: {m['watertight']}, bodies: {m['bodies']}, triangles: {m['triangles']}",
               f"- Volume: {m['volume_mm3']} mm3", ""]
