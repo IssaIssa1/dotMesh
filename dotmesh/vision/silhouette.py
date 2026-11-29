@@ -166,6 +166,33 @@ def remove_parts(svg: str, ids: set[str]) -> tuple[str, list[str]]:
     return ET.tostring(root, encoding="unicode"), names
 
 
+def rotate_svg(svg: str, degrees: int) -> str:
+    """The drawing turned clockwise by a quarter turn, two or three (the view editor lets a
+    face's drawing be turned): its content wrapped in a transform, the frame's width and
+    height swapped for a quarter turn. Parts keep their ids and names."""
+    deg = degrees % 360
+    if deg == 0:
+        return svg
+    if deg not in (90, 180, 270):
+        raise ValueError(f"a drawing turns by quarter turns, not {degrees} degrees")
+    root = _parse(svg)
+    vb = [float(v) for v in re.split(r"[ ,]+", (root.get("viewBox") or "").strip()) if v]
+    x, y, w, h = vb if len(vb) == 4 else (0.0, 0.0, _num(root.get("width"), 1024), _num(root.get("height"), 1024))
+    tx, ty = {90: (h, 0.0), 180: (w, h), 270: (0.0, w)}[deg]
+    g = ET.Element(f"{{{SVG_NS}}}g", {"transform": f"translate({tx:g} {ty:g}) rotate({deg}) translate({-x:g} {-y:g})"})
+    for child in list(root):
+        root.remove(child)
+        g.append(child)
+    root.append(g)
+    nw, nh = (h, w) if deg in (90, 270) else (w, h)
+    root.set("viewBox", f"0 0 {nw:g} {nh:g}")
+    if deg in (90, 270) and root.get("width") and root.get("height"):
+        width, height = root.get("width"), root.get("height")
+        root.set("width", height)
+        root.set("height", width)
+    return ET.tostring(root, encoding="unicode")
+
+
 def prepare_svg(svg: str, through: bool = False, name_rule: bool = True
                 ) -> tuple[str, list[str], list[str], tuple[float, float], list[str]]:
     """Return a black-on-transparent SVG of only the solid parts, the part names kept and
