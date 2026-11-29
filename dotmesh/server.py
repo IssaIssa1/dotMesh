@@ -25,6 +25,7 @@ from .llm.gemini import get_llm
 from .llm.views import ViewGenerator
 from .pipeline import (FACE_OF_VIEW, FACES, FaceEdit, NeedsInput, faces_by_view, new_run_dir, rebuild,
                        request_more, run, submit_choice)
+from .pipeline import _pending_choices as pending_choices
 from .spec import ShapeSpec
 from .speech import SpeechError, transcribe
 from .vision import silhouette
@@ -200,13 +201,36 @@ async def list_runs():
         item = {"id": d.name}
         if res.exists():
             r = json.loads(res.read_text())
-            item.update(status=r.get("status"), description=r.get("description"), photo=bool(r.get("reference_image")),
+            item.update(status=r.get("status"), photo=bool(r.get("reference_image")),
+                        description=(r.get("spec") or {}).get("object_phrase") or r.get("description"),
                         thumb=(r.get("reference") or next(iter((r.get("views") or {}).values()), {}).get("png")))
         elif st.exists():
             s = json.loads(st.read_text())
-            item.update(status="running" if not s.get("done") else s.get("stage"), description=d.name)
+            task = _tasks.get(d.name)
+            if s.get("done"):
+                status = s.get("stage")
+            elif d.name in pending_choices:
+                status = "waiting"  # paused for the user to pick drawings: the viewer can resume it
+            elif task is not None and not task.done():
+                status = "running"
+            else:
+                status = "interrupted"  # its server stopped mid-run; nothing will finish it
+            phrase = None
+            if (d / "spec.json").exists():
+                try:
+                    phrase = json.loads((d / "spec.json").read_text()).get("object_phrase")
+                except (ValueError, AttributeError):
+                    pass
+            item.update(status=status, description=phrase or d.name)
         out.append(item)
     return out[:60]
+
+
+@app.get("/api/runs/{run_id}/lineage")
+async def run_lineage(run_id: str):
+    """What a voice change was made from, or null: most runs have none, so no 404 for the viewer."""
+    f = _run_dir(run_id) / "lineage.json"
+    return JSONResponse(json.loads(f.read_text()) if f.exists() else None)
 
 
 @app.get("/api/runs/{run_id}/status")
